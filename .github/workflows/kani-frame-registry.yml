@@ -12,6 +12,18 @@ on:
       - "rust-kernel/src/memory.rs"
       - ".github/workflows/kani-frame-registry.yml"
 
+  push:
+    branches: [main]
+    paths:
+      - "rust-kernel/research/kani_frame_registry.rs"
+      - "rust-kernel/research/KANI_FRAME_REGISTRY.md"
+      - "rust-kernel/research/kani_transactional_allocator.rs"
+      - "rust-kernel/research/KANI_TRANSACTIONAL_ALLOCATOR.md"
+      - "rust-kernel/research/kani_transactional_negative_control.py"
+      - "rust-kernel/src/frame_registry.rs"
+      - "rust-kernel/src/memory.rs"
+      - ".github/workflows/kani-frame-registry.yml"
+
 permissions:
   contents: read
 
@@ -20,7 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
-      - name: Check out the exact pull-request revision
+      - name: Check out the workflow revision
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install pinned Kani verifier (research job only)
         shell: bash

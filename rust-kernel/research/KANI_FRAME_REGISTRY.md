@@ -55,3 +55,7 @@ Reviewer record must include: exact Git SHA, Kani version, target/toolchain, eac
 **Next bounded decision:** Only after confirming the harnesses compile and produce meaningful successful coverage should we consider extending the proof to `TransactionalFrameAllocator`, with a documented source-construction contract and failure-state snapshot. Preserve PR #104's Limine-map fix as a separate decision and do not merge either PR as part of this pilot.
 
 Sources: [Kani usage](https://model-checking.github.io/kani/usage.html), [Kani coverage semantics](https://model-checking.github.io/kani/verification-results.html), [Kani unwinding requirements](https://model-checking.github.io/kani/reference/attributes.html), [Embers R1 architecture research draft PR #103](https://github.com/bit-foundry-labs/embers-kernel/pull/103), and [Limine-map compatibility draft PR #104](https://github.com/bit-foundry-labs/embers-kernel/pull/104).
+
+## Consolidated verification
+
+PR #105 now includes the transactional harnesses formerly proposed in #106 (closed without merge). The prior exact-head run [46293285081](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/46293285081) at `e8284d46dcaada38d150ecdc4a291b84181bfef5` reported seven successful harnesses and twelve satisfied cover conditions. Unreachable checks, unsupported panic-runtime constructs and sequential atomic modeling limit the assurance claim. This historical result does not validate later revisions. Relevant pushes to main now also trigger verification.

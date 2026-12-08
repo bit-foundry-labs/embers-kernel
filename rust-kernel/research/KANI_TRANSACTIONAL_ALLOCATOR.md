@@ -1,6 +1,6 @@
 # Kani research: transactional frame-allocation contracts
 
-**Status (2026-11-20):** Bounded Kani assertions and coverage **passed for the first source-complete checkpoint** `6f0f12af1c7df271aed2bef0873d6266bd205a3a` in [Kani CI run 44820387890](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/44820387890). Independent review and exact-head CI after subsequent documentation changes remain outstanding. This is a stacked follow-up to [draft PR #105](https://github.com/bit-foundry-labs/embers-kernel/pull/105).
+**Status (2026-11-20):** Bounded Kani assertions and coverage **passed for the first source-complete checkpoint** `6f0f12af1c7df271aed2bef0873d6266bd205a3a` in [Kani CI run 44820387890](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/44820387890). Independent review and exact-head CI after subsequent documentation changes remain outstanding. This work is now consolidated in [draft PR #105](https://github.com/bit-foundry-labs/embers-kernel/pull/105); #106 was closed without merge.
 
 ## What this verifies
 
@@ -29,7 +29,7 @@ The initial attempt on this source checkpoint failed `rustfmt --check` because a
 
 ## Required execution and reviewer evidence
 
-The Kani workflow inherited from draft PR #105 is extended in this stacked change. It installs **Kani 0.68.0** in a read-only, ephemeral GitHub Actions runner, runs the existing registry proofs and then executes:
+The consolidated PR #105 Kani workflow runs on relevant pull requests and pushes to main. It installs **Kani 0.68.0** in a read-only, ephemeral GitHub Actions runner, runs the existing registry proofs and then executes:
 
 ```bash
 kani rust-kernel/research/kani_transactional_allocator.rs
@@ -52,7 +52,7 @@ If the one-shot boot-permit path is unsupported by Kani, report that as a tool-c
 
 The separate [`kani_transactional_negative_control.py`](kani_transactional_negative_control.py) script copies the **real production** `memory.rs` and `frame_registry.rs` plus the unmodified proof harness into a freshly created OS temporary directory. It makes exactly one deliberate mutation **in that temporary copy only**: the pool advances before registry owner/capacity validation. A rejected owner request can therefore consume frames, contradicting the rejection-atomicity invariant.
 
-The dedicated Kani job verifies the positive, unmodified proofs first and then invokes the script. **Expected negative-control result:** the `rejection_preserves_pool_and_every_exposed_slot` harness fails a Kani assertion, Kani returns a nonzero status, and the script treats that expected failure as **negative-control success**. It rejects an ordinary compilation error, tool crash, or green Kani proof as invalid evidence. All original files remain untouched. The script fails closed if the exact production transaction body changes and the intentional mutation can no longer be applied uniquely.
+The dedicated Kani job verifies the positive, unmodified proofs first and then invokes the script. **Expected negative-control result:** the `rejection_preserves_pool_and_every_exposed_slot` harness fails the exact assertion `frames.remaining_pages() == before_pages`, Kani returns a nonzero status, and the script treats that expected failure as **negative-control success**. It rejects an ordinary compilation error, tool crash, or green Kani proof as invalid evidence. All original files remain untouched. The script fails closed if the exact production transaction body changes and the intentional mutation can no longer be applied uniquely.
 
 ```bash
 python3 rust-kernel/research/kani_transactional_negative_control.py
@@ -64,7 +64,7 @@ This tests **sensitivity to one representative failure-atomicity bug**. It is no
 
 1. Only claim bounded allocator properties if all four exact-head harnesses pass with their intended coverage.
 2. Check the source import paths and ensure any future `memory.rs` and `frame_registry.rs` updates trigger the Kani workflow. This is essential: a successful proof on stale code does not cover a later implementation.
-3. Keep this PR stacked on draft #105; do not merge or flatten until the prerequisite is reviewed.
+3. Keep consolidated PR #105 in draft until independent review and fresh CI are complete.
 4. Then consider whether the next most valuable experiment is the M06 page-table frame *lifetime* boundary, not a third symbolic reservation wrapper.
 
 Further sources: [official Kani documentation](https://model-checking.github.io/kani/), [Embers architecture-security draft #103](https://github.com/bit-foundry-labs/embers-kernel/pull/103), [M06 physical frame inventory](../../rust-kernel/M06E_TRANSACTIONAL_RESERVATIONS.md), [M06 paging prerequisites](../../docs/PAGING_TRANSITION_V1.md).

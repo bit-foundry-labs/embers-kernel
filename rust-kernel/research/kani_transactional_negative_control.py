@@ -86,7 +86,9 @@ def run_negative_control() -> None:
             result.returncode == 0
             or "VERIFICATION:- FAILED" not in report
             or "- Status: FAILURE" not in report
-            or "assertion" not in report
+            or [line.split("Failed Checks: ", 1)[1].strip()
+                for line in report.splitlines() if "Failed Checks: " in line]
+            != ["assertion failed: frames.remaining_pages() == before_pages"]
             or f"Checking harness verification::{HARNESS}" not in report
         ):
             print(report[-7000:])
