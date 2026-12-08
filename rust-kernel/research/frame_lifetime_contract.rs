@@ -59,6 +59,7 @@ pub enum Phase {
     Prepared,
     Active,
     Retired,
+    Quiesced,
     Quarantined,
 }
 
@@ -94,6 +95,7 @@ pub enum ProposedStep {
     Prepare,
     Activate,
     Retire,
+    ConfirmQuiescence,
     Quarantine,
 }
 
@@ -148,13 +150,16 @@ impl FrameRecord {
                 Phase::Retired,
                 evidence.no_new_references_after_retirement,
             ),
-            ProposedStep::Quarantine => (
+            ProposedStep::ConfirmQuiescence => (
                 Phase::Retired,
-                Phase::Quarantined,
+                Phase::Quiesced,
                 evidence.cpu_translations_quiesced
                     && evidence.device_translations_quiesced
                     && evidence.outstanding_references_drained,
             ),
+            // Containment does not require proof that existing access stopped.
+            // Quarantine permanently denies reuse in this proposed lifecycle.
+            ProposedStep::Quarantine => (Phase::Retired, Phase::Quarantined, true),
         };
         if self.phase != expected {
             return Err(GateError::WrongPhase);
@@ -170,7 +175,8 @@ impl FrameRecord {
 }
 
 // Deliberately NO release-to-free or reinterpret-as-capability operation.
-// Even Quarantined cannot be reused under this research model.
+// Neither Quiesced nor Quarantined has an outgoing step in this model.
+// Public, copyable records do not enforce either terminal state.
 
 fn main() {}
 
@@ -292,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn retirement_and_quarantine_require_separate_quiescence() {
+    fn retirement_and_confirmed_quiescence_require_separate_evidence() {
         let mut record = candidate();
         for step in [
             ProposedStep::Reserve,
@@ -319,19 +325,20 @@ mod tests {
                 _ => evidence.outstanding_references_drained = false,
             }
             assert_eq!(
-                record.advance(ProposedStep::Quarantine, evidence),
+                record.advance(ProposedStep::ConfirmQuiescence, evidence),
                 Err(GateError::EvidenceMissing)
             );
         }
         record = record
-            .advance(ProposedStep::Quarantine, full_evidence())
+            .advance(ProposedStep::ConfirmQuiescence, full_evidence())
             .unwrap();
-        assert_eq!(record.phase, Phase::Quarantined);
+        assert_eq!(record.phase, Phase::Quiesced);
         for step in [
             ProposedStep::Reserve,
             ProposedStep::Prepare,
             ProposedStep::Activate,
             ProposedStep::Retire,
+            ProposedStep::ConfirmQuiescence,
             ProposedStep::Quarantine,
         ] {
             assert_eq!(
@@ -339,6 +346,66 @@ mod tests {
                 Err(GateError::WrongPhase)
             );
         }
+    }
+
+    #[test]
+    fn hung_device_can_be_quarantined_without_quiescence() {
+        let mut record = candidate();
+        for step in [
+            ProposedStep::Reserve,
+            ProposedStep::Prepare,
+            ProposedStep::Activate,
+            ProposedStep::Retire,
+        ] {
+            record = record.advance(step, full_evidence()).unwrap();
+        }
+        let evidence = ClaimedEvidence {
+            cpu_translations_quiesced: true,
+            ..ClaimedEvidence::default()
+        };
+        assert_eq!(
+            record.advance(ProposedStep::ConfirmQuiescence, evidence),
+            Err(GateError::EvidenceMissing)
+        );
+        let quarantined = record.advance(ProposedStep::Quarantine, evidence).unwrap();
+        assert_eq!(quarantined.phase, Phase::Quarantined);
+        for step in [
+            ProposedStep::Reserve,
+            ProposedStep::Prepare,
+            ProposedStep::Activate,
+            ProposedStep::Retire,
+            ProposedStep::ConfirmQuiescence,
+            ProposedStep::Quarantine,
+        ] {
+            assert_eq!(
+                quarantined.advance(step, full_evidence()),
+                Err(GateError::WrongPhase)
+            );
+        }
+    }
+
+    #[test]
+    fn quarantine_requires_retirement_but_not_quiescence() {
+        let mut record = candidate();
+        for step in [
+            ProposedStep::Reserve,
+            ProposedStep::Prepare,
+            ProposedStep::Activate,
+            ProposedStep::Retire,
+        ] {
+            assert_eq!(
+                record.advance(ProposedStep::Quarantine, full_evidence()),
+                Err(GateError::WrongPhase)
+            );
+            record = record.advance(step, full_evidence()).unwrap();
+        }
+        assert_eq!(
+            record
+                .advance(ProposedStep::Quarantine, ClaimedEvidence::default())
+                .unwrap()
+                .phase,
+            Phase::Quarantined
+        );
     }
 
     #[test]

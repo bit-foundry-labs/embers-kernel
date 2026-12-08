@@ -12,7 +12,7 @@ The boot loader's region descriptions, a numeric `FrameReservation`, HHDM addres
 - [#83](https://github.com/bit-foundry-labs/embers-kernel/pull/83) and stacked [#108](https://github.com/bit-foundry-labs/embers-kernel/pull/108) observe HHDM backing and disjointness from **visited** active page-table pages; these are not complete alias, lifetime, or DMA proofs.
 - Draft [#66](https://github.com/bit-foundry-labs/embers-kernel/pull/66) always blocks its mock CR3 transition because a real table builder and stack-survival evidence do not exist. This change **does not unlock #66**.
 
-## The proposed monotonic lifecycle
+## The proposed monotonic lifecycle (two terminal branches)
 
 The host model in [`research/frame_lifetime_contract.rs`](research/frame_lifetime_contract.rs) records one numeric span and its intended role (page table or transition stack). Its phases are:
 
@@ -23,9 +23,10 @@ The host model in [`research/frame_lifetime_contract.rs`](research/frame_lifetim
 | **Prepared** | Verified physical backing and writable inherited mapping; exclusive write access; actual zero initialization | Numerical HHDM validity or read-only QMP checks do not justify Rust dereferences or prove zeroed bytes |
 | **Active** | Complete preservation of executing text, data, stack, GDT/IDT/TSS/IST/fault path, old root/boot storage and single-BSP interrupt discipline | A passing host gate cannot install a new root or guarantee post-CR3 survival |
 | **Retired** | No new references may be acquired; old active use is ending, but existing CPU/device references may remain | Retired does not mean free or safe to overwrite |
-| **Quarantined** | Asserted CPU translation quiescence, device translation quiescence, and drained references | Even this host state has **no release or reuse operation**; actual revocation needs a separate implementation and review |
+| **Quiesced** | Asserted CPU and device translation quiescence and drained references | Even this host state has **no release or reuse operation** |
+| **Quarantined** | Retired frame permanently excluded from reuse in the proposed lifecycle, including when a device hangs or evidence is missing | Quarantine is containment, not proof that old references or DMA have stopped |
 
-Every `advance()` rejects the wrong phase **before** considering evidence and leaves the original record unchanged if a guard is missing. Numeric span construction rejects arithmetic overflow, unaligned addresses and overlap against the supplied exclusions. No `advance()` step turns a quarantined record back into a candidate, and the model issues no Rust pointer. However, `FrameRecord` has public fields and is `Copy`: callers can construct or alter a record's phase or retain earlier copies. The API therefore does not enforce monotonicity, unique ownership, irreversible quarantine, or prevention of reuse.
+Every `advance()` rejects the wrong phase **before** considering evidence and leaves the original record unchanged if a guard is missing. Numeric span construction rejects arithmetic overflow, unaligned addresses and overlap against the supplied exclusions. Neither terminal branch (`Quiesced` or `Quarantined`) has an outgoing `advance()` step, and the model issues no Rust pointer. However, `FrameRecord` has public fields and is `Copy`: callers can construct or alter a record's phase or retain earlier copies. The API therefore does not enforce monotonicity, unique ownership, irreversible quarantine, or prevention of reuse.
 
 **All `ClaimedEvidence` fields are deliberately caller-forgeable and untrusted.** This is a *requirements model*, not the future runtime API. The real implementation must replace each boolean with proven/enforced invariants tied to the sole allocator, actual translations and memory ownership. It must not wire this toy model into the boot path or let an AI/policy agent supply trusted proof flags.
 
@@ -49,7 +50,7 @@ clippy-driver --edition=2021 --test research/frame_lifetime_contract.rs -D warni
 /tmp/embers-m06-lifetime-gate --nocapture
 ```
 
-Tests cover rejected invalid ranges, non-usable inputs, overlaps, missing sole issuer, skipped phases, each missing initialization/mapping requirement, each absent activation-survival obligation, rejected early retirement, and each missing CPU/device/reference quiescence condition. The model has no release-to-free operation, but its public, copyable records do not enforce non-reuse or irreversible quarantine.
+Tests cover rejected invalid ranges, non-usable inputs, overlaps, missing sole issuer, skipped phases, each missing initialization/mapping requirement, each absent activation-survival obligation, rejected early retirement, each missing CPU/device/reference quiescence condition, quarantine without quiescence (including a hung device), and rejection of outgoing transitions from both terminal phases. The model has no release-to-free operation. Quarantine requires retirement but does not require quiescence; this matches the containment intent of the existing M05 ledger. Public, copyable records do not enforce non-reuse or irreversible quarantine. The earlier record can still be copied or modified outside `advance()`.
 
 **These are host contract tests, not Kani proofs or live x86-64 security tests.** A green memory/QEMU CI suite confirms no observed regression on its tested profiles, not a verified physical-frame authority design. The proposed gate is a *review checklist*; only calls to `advance()` with missing evidence or an unexpected phase fail closed.
 
