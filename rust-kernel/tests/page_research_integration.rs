@@ -258,28 +258,29 @@ fn stage_candidate_branches(
         if fail_before == Some(index) {
             return Err(StageError::Injected(index));
         }
-        if plan[..index]
-            .iter()
-            .any(|(_, prior)| prior.frame == mapping.frame && (prior.exclusive || mapping.exclusive))
-        {
+        if plan[..index].iter().any(|(_, prior)| {
+            prior.frame == mapping.frame && (prior.exclusive || mapping.exclusive)
+        }) {
             return Err(StageError::ConflictingExclusiveAlias);
         }
         // The proposed batch is not an exhaustive inventory of earlier mappings.
         // Admit an existing alias only when this same batch explicitly staged it
         // as shareable. A preexisting entry has no trustworthy share metadata.
-        if tables.iter().enumerate().any(|(table_index, table)| (0..512).any(|slot| {
-            table.entry(slot).is_some_and(|entry| {
-                (entry & 1 != 0)
-                    && (entry & !0xfff) == mapping.frame
-                    && !plan[..index].iter().any(|(prior_branch, prior)| {
-                        *prior_branch == table_index
-                            && prior.slot == slot
-                            && prior.frame == mapping.frame
-                            && !prior.exclusive
-                            && !mapping.exclusive
-                    })
+        if tables.iter().enumerate().any(|(table_index, table)| {
+            (0..512).any(|slot| {
+                table.entry(slot).is_some_and(|entry| {
+                    (entry & 1 != 0)
+                        && (entry & !0xfff) == mapping.frame
+                        && !plan[..index].iter().any(|(prior_branch, prior)| {
+                            *prior_branch == table_index
+                                && prior.slot == slot
+                                && prior.frame == mapping.frame
+                                && !prior.exclusive
+                                && !mapping.exclusive
+                        })
+                })
             })
-        })) {
+        }) {
             return Err(StageError::UntrackedExistingAlias);
         }
         tables[branch]
@@ -297,8 +298,22 @@ fn cross_branch_alias_requires_explicit_sharing() {
     for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
         let mut tables = [LeafTable::new(), LeafTable::new()];
         let plan = [
-            (0, ProposedLeaf { slot: 2, frame: 0x4000, exclusive: first }),
-            (1, ProposedLeaf { slot: 2, frame: 0x4000, exclusive: second }),
+            (
+                0,
+                ProposedLeaf {
+                    slot: 2,
+                    frame: 0x4000,
+                    exclusive: first,
+                },
+            ),
+            (
+                1,
+                ProposedLeaf {
+                    slot: 2,
+                    frame: 0x4000,
+                    exclusive: second,
+                },
+            ),
         ];
         let result = stage_candidate_branches(&mut tables, &plan, None);
         assert_eq!(tables[0].entry(2), Some(0x4003));
@@ -319,10 +334,16 @@ fn cross_branch_failure_preserves_prefix_and_existing_entries() {
     for completed in 0..=plan.len() {
         let mut tables = [LeafTable::new(), LeafTable::new()];
         tables[1].insert(23, 0xa000, 36, true).unwrap();
-        assert_eq!(stage_candidate_branches(&mut tables, &plan, Some(completed)), Err(StageError::Injected(completed)));
+        assert_eq!(
+            stage_candidate_branches(&mut tables, &plan, Some(completed)),
+            Err(StageError::Injected(completed))
+        );
         assert_eq!(tables[1].entry(23), Some(0xa003));
         for (index, (branch, leaf)) in plan.iter().enumerate() {
-            assert_eq!(tables[*branch].entry(leaf.slot), Some(if index < completed { leaf.frame | 3 } else { 0 }));
+            assert_eq!(
+                tables[*branch].entry(leaf.slot),
+                Some(if index < completed { leaf.frame | 3 } else { 0 })
+            );
         }
     }
 }
@@ -332,8 +353,18 @@ fn unknown_alias_in_other_branch_is_rejected() {
     for exclusive in [true, false] {
         let mut tables = [LeafTable::new(), LeafTable::new()];
         tables[1].insert(2, 0x4000, 36, true).unwrap();
-        let plan = [(0, ProposedLeaf { slot: 2, frame: 0x4000, exclusive })];
-        assert_eq!(stage_candidate_branches(&mut tables, &plan, None), Err(StageError::UntrackedExistingAlias));
+        let plan = [(
+            0,
+            ProposedLeaf {
+                slot: 2,
+                frame: 0x4000,
+                exclusive,
+            },
+        )];
+        assert_eq!(
+            stage_candidate_branches(&mut tables, &plan, None),
+            Err(StageError::UntrackedExistingAlias)
+        );
         assert_eq!(tables[0].entry(2), Some(0));
         assert_eq!(tables[1].entry(2), Some(0x4003));
     }
