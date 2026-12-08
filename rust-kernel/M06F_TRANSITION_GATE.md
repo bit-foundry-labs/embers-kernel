@@ -76,3 +76,7 @@ cross-profile fault tests. The current boot-matrix workflow retains all
 QMP, ELF, stack, and paging checks, adding only a host-only transition-gate
 format/test step. No runtime CR3 code or privileged behavior was changed.
 CI must be rechecked at the reconciled head before review or merge.
+
+## December 7 integration refresh
+
+Reconciled with main at `992fc197776076cf428f0a2687050e10e4b15e84`, retaining the current boot workflow, including the inherited HHDM backing check and mirror fallback. The host gate still cannot authorize activation. A future builder must provide authenticated completion evidence bound to the exact root and its owned frames, plus independent mapping and stack survival evidence. A successful synthetic leaf batch from draft #102 is not such evidence; failed or incomplete batches must never produce transition authority. No production connection or positive mock path is added. Fresh exact-head CI and independent review are required.

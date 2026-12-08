@@ -208,3 +208,36 @@ fn hhdm_candidate_overflow_is_rejected_without_mock_write() {
         },
     );
 }
+
+#[test]
+fn capacity_exhaustion_keeps_transition_blocked() {
+    let reservations: Vec<_> = (0..17)
+        .map(|index| reservation(0x100000 + index * PAGE_BYTES, 1, 1))
+        .collect();
+    assert_rejected_without_write(
+        &valid_input(&reservations),
+        GateError::InvalidReservation {
+            index: 16,
+            error: RegistryError::CapacityExhausted,
+        },
+    );
+}
+
+#[test]
+fn last_frame_hhdm_overflow_keeps_transition_blocked() {
+    let reservations = [reservation(0x100000, 2, 1)];
+    let input = PreflightInput {
+        provenance: Some(
+            AddressProvenance::new(0xffff_ffff_ffef_f000, 0x200000, 0xffff_ffff_8000_0000)
+                .unwrap(),
+        ),
+        ..valid_input(&reservations)
+    };
+    assert_rejected_without_write(
+        &input,
+        GateError::InvalidHhdmCandidate {
+            index: 0,
+            error: address_provenance::ProvenanceError::AddressOverflow,
+        },
+    );
+}
