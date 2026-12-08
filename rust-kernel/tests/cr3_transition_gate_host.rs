@@ -228,8 +228,7 @@ fn last_frame_hhdm_overflow_keeps_transition_blocked() {
     let reservations = [reservation(0x100000, 2, 1)];
     let input = PreflightInput {
         provenance: Some(
-            AddressProvenance::new(0xffff_ffff_ffef_f000, 0x200000, 0xffff_ffff_8000_0000)
-                .unwrap(),
+            AddressProvenance::new(0xffff_ffff_ffef_f000, 0x200000, 0xffff_ffff_8000_0000).unwrap(),
         ),
         ..valid_input(&reservations)
     };
