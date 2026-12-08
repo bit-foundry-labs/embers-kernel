@@ -63,3 +63,309 @@ fn encoded_supervisor_leaf_drives_translation_and_permissions() {
         }
     }
 }
+
+// A host-only staged batch model, not an actual page-table constructor.
+// The real M06 transition is blocked: this never touches frames, CPU page
+// tables, the active root, or a CR3 writer.
+#[derive(Clone, Copy)]
+struct ProposedLeaf {
+    slot: usize,
+    frame: u64,
+    exclusive: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StageError {
+    Injected(usize),
+    ConflictingExclusiveAlias,
+    UntrackedExistingAlias,
+    Leaf(page_entry::TableError),
+}
+
+// This model intentionally retains earlier staged entries after an error.
+// A future builder must keep partially constructed tables uninstalled and
+// establish physical-frame ownership before writing real memory.
+fn stage_candidate_leaves(
+    table: &mut LeafTable,
+    plan: &[ProposedLeaf],
+    fail_before: Option<usize>,
+) -> Result<(), StageError> {
+    for (index, mapping) in plan.iter().enumerate() {
+        if fail_before == Some(index) {
+            return Err(StageError::Injected(index));
+        }
+        if plan[..index]
+            .iter()
+            .any(|prior| prior.frame == mapping.frame && (prior.exclusive || mapping.exclusive))
+        {
+            return Err(StageError::ConflictingExclusiveAlias);
+        }
+        // The proposed batch is not an exhaustive inventory of earlier mappings.
+        // Admit an existing alias only when this same batch explicitly staged it
+        // as shareable. A preexisting entry has no trustworthy share metadata.
+        if (0..512).any(|slot| {
+            table.entry(slot).is_some_and(|entry| {
+                (entry & 1 != 0)
+                    && (entry & !0xfff) == mapping.frame
+                    && !plan[..index].iter().any(|prior| {
+                        prior.slot == slot
+                            && prior.frame == mapping.frame
+                            && !prior.exclusive
+                            && !mapping.exclusive
+                    })
+            })
+        }) {
+            return Err(StageError::UntrackedExistingAlias);
+        }
+        table
+            .insert(mapping.slot, mapping.frame, 36, true)
+            .map_err(StageError::Leaf)?;
+    }
+    if fail_before == Some(plan.len()) {
+        return Err(StageError::Injected(plan.len()));
+    }
+    Ok(())
+}
+
+fn proposed_leaves() -> [ProposedLeaf; 3] {
+    [
+        ProposedLeaf {
+            slot: 2,
+            frame: 0x4000,
+            exclusive: true,
+        },
+        ProposedLeaf {
+            slot: 3,
+            frame: 0x5000,
+            exclusive: true,
+        },
+        ProposedLeaf {
+            slot: 4,
+            frame: 0x6000,
+            exclusive: true,
+        },
+    ]
+}
+
+#[test]
+fn every_injected_construction_boundary_leaves_only_a_staged_prefix() {
+    let plan = proposed_leaves();
+    for completed in 0..=plan.len() {
+        let mut candidate = LeafTable::new();
+        assert_eq!(
+            stage_candidate_leaves(&mut candidate, &plan, Some(completed)),
+            Err(StageError::Injected(completed))
+        );
+        for (index, mapping) in plan.iter().enumerate() {
+            let expected = if index < completed {
+                mapping.frame | 0b11
+            } else {
+                0
+            };
+            assert_eq!(candidate.entry(mapping.slot), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn late_leaf_validation_error_preserves_partial_candidate_for_detection() {
+    let mut plan = proposed_leaves();
+    plan[2].frame = 0x6001;
+    let mut candidate = LeafTable::new();
+    assert_eq!(
+        stage_candidate_leaves(&mut candidate, &plan, None),
+        Err(StageError::Leaf(page_entry::TableError::InvalidEntry(
+            page_entry::EntryError::UnalignedAddress
+        )))
+    );
+    assert_eq!(candidate.entry(plan[0].slot), Some(0x4003));
+    assert_eq!(candidate.entry(plan[1].slot), Some(0x5003));
+    assert_eq!(candidate.entry(plan[2].slot), Some(0));
+}
+
+#[test]
+fn occupied_middle_slot_keeps_existing_mapping_and_staged_prefix() {
+    let plan = proposed_leaves();
+    let mut candidate = LeafTable::new();
+    // Simulate an already-occupied destination before staging begins.
+    assert_eq!(candidate.insert(plan[1].slot, 0xa000, 36, true), Ok(()));
+
+    assert_eq!(
+        stage_candidate_leaves(&mut candidate, &plan, None),
+        Err(StageError::Leaf(page_entry::TableError::Occupied))
+    );
+    // The first proposal was staged, the prior entry was not overwritten,
+    // and the later proposal was never admitted.
+    assert_eq!(candidate.entry(plan[0].slot), Some(0x4003));
+    assert_eq!(candidate.entry(plan[1].slot), Some(0xa003));
+    assert_eq!(candidate.entry(plan[2].slot), Some(0));
+}
+
+#[test]
+fn exclusive_alias_is_rejected_without_banning_all_intentional_aliases() {
+    let mut plan = proposed_leaves();
+    plan[1].frame = plan[0].frame;
+
+    let mut candidate = LeafTable::new();
+    assert_eq!(
+        stage_candidate_leaves(&mut candidate, &plan, None),
+        Err(StageError::ConflictingExclusiveAlias)
+    );
+    assert_eq!(candidate.entry(plan[0].slot), Some(0x4003));
+    assert_eq!(candidate.entry(plan[1].slot), Some(0));
+
+    // An explicitly non-exclusive host model can represent two aliases.
+    // This is not an authorization or proof that such aliases are safe.
+    plan[0].exclusive = false;
+    plan[1].exclusive = false;
+    let mut shared_candidate = LeafTable::new();
+    assert_eq!(
+        stage_candidate_leaves(&mut shared_candidate, &plan, None),
+        Ok(())
+    );
+    assert_eq!(shared_candidate.entry(plan[0].slot), Some(0x4003));
+    assert_eq!(shared_candidate.entry(plan[1].slot), Some(0x4003));
+}
+
+#[test]
+fn unknown_preexisting_alias_is_rejected_for_exclusive_and_shared_proposals() {
+    for exclusive in [true, false] {
+        let mut candidate = LeafTable::new();
+        candidate.insert(23, 0x4000, 36, true).unwrap();
+        let mut plan = proposed_leaves();
+        plan[0].exclusive = exclusive;
+
+        assert_eq!(
+            stage_candidate_leaves(&mut candidate, &plan, None),
+            Err(StageError::UntrackedExistingAlias)
+        );
+        // The candidate did not overwrite its older mapping or stage a new one.
+        assert_eq!(candidate.entry(23), Some(0x4003));
+        for mapping in plan {
+            assert_eq!(candidate.entry(mapping.slot), Some(0));
+        }
+    }
+}
+
+// Two synthetic leaf tables, not a complete address space or activation gate.
+// Branch indices in these fixed test plans are always 0 or 1.
+fn stage_candidate_branches(
+    tables: &mut [LeafTable; 2],
+    plan: &[(usize, ProposedLeaf)],
+    fail_before: Option<usize>,
+) -> Result<(), StageError> {
+    for (index, &(branch, mapping)) in plan.iter().enumerate() {
+        if fail_before == Some(index) {
+            return Err(StageError::Injected(index));
+        }
+        if plan[..index].iter().any(|(_, prior)| {
+            prior.frame == mapping.frame && (prior.exclusive || mapping.exclusive)
+        }) {
+            return Err(StageError::ConflictingExclusiveAlias);
+        }
+        // The proposed batch is not an exhaustive inventory of earlier mappings.
+        // Admit an existing alias only when this same batch explicitly staged it
+        // as shareable. A preexisting entry has no trustworthy share metadata.
+        if tables.iter().enumerate().any(|(table_index, table)| {
+            (0..512).any(|slot| {
+                table.entry(slot).is_some_and(|entry| {
+                    (entry & 1 != 0)
+                        && (entry & !0xfff) == mapping.frame
+                        && !plan[..index].iter().any(|(prior_branch, prior)| {
+                            *prior_branch == table_index
+                                && prior.slot == slot
+                                && prior.frame == mapping.frame
+                                && !prior.exclusive
+                                && !mapping.exclusive
+                        })
+                })
+            })
+        }) {
+            return Err(StageError::UntrackedExistingAlias);
+        }
+        tables[branch]
+            .insert(mapping.slot, mapping.frame, 36, true)
+            .map_err(StageError::Leaf)?;
+    }
+    if fail_before == Some(plan.len()) {
+        return Err(StageError::Injected(plan.len()));
+    }
+    Ok(())
+}
+
+#[test]
+fn cross_branch_alias_requires_explicit_sharing() {
+    for (first, second) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut tables = [LeafTable::new(), LeafTable::new()];
+        let plan = [
+            (
+                0,
+                ProposedLeaf {
+                    slot: 2,
+                    frame: 0x4000,
+                    exclusive: first,
+                },
+            ),
+            (
+                1,
+                ProposedLeaf {
+                    slot: 2,
+                    frame: 0x4000,
+                    exclusive: second,
+                },
+            ),
+        ];
+        let result = stage_candidate_branches(&mut tables, &plan, None);
+        assert_eq!(tables[0].entry(2), Some(0x4003));
+        if first || second {
+            assert_eq!(result, Err(StageError::ConflictingExclusiveAlias));
+            assert_eq!(tables[1].entry(2), Some(0));
+        } else {
+            assert_eq!(result, Ok(()));
+            assert_eq!(tables[1].entry(2), Some(0x4003));
+        }
+    }
+}
+
+#[test]
+fn cross_branch_failure_preserves_prefix_and_existing_entries() {
+    let leaves = proposed_leaves();
+    let plan = [(0, leaves[0]), (1, leaves[1]), (0, leaves[2])];
+    for completed in 0..=plan.len() {
+        let mut tables = [LeafTable::new(), LeafTable::new()];
+        tables[1].insert(23, 0xa000, 36, true).unwrap();
+        assert_eq!(
+            stage_candidate_branches(&mut tables, &plan, Some(completed)),
+            Err(StageError::Injected(completed))
+        );
+        assert_eq!(tables[1].entry(23), Some(0xa003));
+        for (index, (branch, leaf)) in plan.iter().enumerate() {
+            assert_eq!(
+                tables[*branch].entry(leaf.slot),
+                Some(if index < completed { leaf.frame | 3 } else { 0 })
+            );
+        }
+    }
+}
+
+#[test]
+fn unknown_alias_in_other_branch_is_rejected() {
+    for exclusive in [true, false] {
+        let mut tables = [LeafTable::new(), LeafTable::new()];
+        tables[1].insert(2, 0x4000, 36, true).unwrap();
+        let plan = [(
+            0,
+            ProposedLeaf {
+                slot: 2,
+                frame: 0x4000,
+                exclusive,
+            },
+        )];
+        assert_eq!(
+            stage_candidate_branches(&mut tables, &plan, None),
+            Err(StageError::UntrackedExistingAlias)
+        );
+        assert_eq!(tables[0].entry(2), Some(0));
+        assert_eq!(tables[1].entry(2), Some(0x4003));
+    }
+}
