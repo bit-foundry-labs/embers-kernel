@@ -314,6 +314,52 @@ def self_test() -> None:
     rejected(lambda: inspect_reservations(
         samples, frame + PAGE, cells.__getitem__, 40),
         "reserved frame backs active HHDM paging structure")
+    # Check every paging-structure level and both candidates. The recording
+    # reader must never receive an address within either candidate frame.
+    for link in (None, pml4, pdpt, pd):
+        for collision in (frame, frame + PAGE):
+            fixture = dict(cells)
+            collision_root = root
+            if link is None:
+                collision_root = collision
+            else:
+                fixture[link] = collision | 3
+            reads = []
+
+            def recording_read(address):
+                reads.append(address)
+                return fixture[address]
+
+            rejected(lambda: inspect_reservations(
+                samples, collision_root, recording_read, 40),
+                "reserved frame backs active HHDM paging structure")
+            assert all((address & ~(PAGE - 1)) not in
+                       {frame, frame + PAGE} for address in reads)
+            assert len(reads) == (0 if link is None else
+                                  (pml4, pdpt, pd).index(link) + 1)
+
+    # Adjacent frames straddling a 2 MiB boundary require separate PTs.
+    # The second branch must contribute to the observed table set.
+    boundary = (1 << 21) - PAGE
+    boundary_va = hhdm + boundary
+    split_samples = [(boundary, boundary_va),
+                     (boundary + PAGE, boundary_va + PAGE)]
+    split_cells = {
+        pml4: 0x2003, pdpt: 0x3003,
+        0x3000: 0x4003, 0x3008: 0x5003,
+        0x4000 + 511 * 8: boundary | 3,
+        0x5000: (boundary + PAGE) | 3,
+    }
+    split_visited = set()
+    assert inspect_reservations(
+        split_samples, root, split_cells.__getitem__, 40, split_visited
+    ) == [(boundary, PAGE), (boundary + PAGE, PAGE)]
+    assert split_visited == {root, 0x2000, 0x3000, 0x4000, 0x5000}
+    split_cells[0x3008] = (boundary + PAGE) | 3
+    rejected(lambda: inspect_reservations(
+        split_samples, root, split_cells.__getitem__, 40),
+        "reserved frame backs active HHDM paging structure")
+
     rejected(lambda: walk_hhdm(0, va, cells.__getitem__, 40),
              "invalid inherited CR3 root")
     rejected(lambda: walk_hhdm(PHYSICAL_RAM, va, cells.__getitem__, 40),
