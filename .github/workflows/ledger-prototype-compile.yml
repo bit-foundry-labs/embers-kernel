@@ -1,0 +1,18 @@
+name: Standalone ledger prototype (host only)
+on:
+  push:
+    branches: [test/m06-ledger-prototype-compile-20261208]
+permissions:
+  contents: read
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and test standalone prototype
+        working-directory: research/ledger-prototype-compile
+        run: |
+          rustc --version
+          cargo --version
+          cargo test --offline --verbose
