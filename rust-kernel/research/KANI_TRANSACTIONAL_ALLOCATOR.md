@@ -13,7 +13,7 @@ The harness assumes a single, aligned `USABLE` physical span starting at `MIN_PH
 | `rejection_preserves_pool_and_every_exposed_slot` | Page count `u8` in `0..=10`; owner `u8` in `0..=2` | Any rejected transaction preserves remaining pages and every exposed reservation slot; separately cover success, zero pages, insufficient frames, and invalid owner |
 | `accepted_reservation_consumes_exact_number_of_frames` | `1..=6` pages; owner `1..=2` | Exactly the requested pages are committed, the old boot reservation is unchanged, the new record is contiguous, in-span and matches the caller's request |
 | `full_registry_rejects_after_pool_preflight_without_consumption` | `1..=6` pages with valid owner 2; registry has one occupied slot | A request that passes pool preflight but fails registry capacity checks does not consume frames or change registry slots |
-| `full_width_page_count_cannot_consume_frames_on_rejection` | Arbitrary `u64` page count; owner 1 | Rejecting overflow, shortage or zero-length counts leaves remaining pages and both records unchanged; cover arithmetic overflow and acceptance |
+| `full_width_page_count_cannot_consume_frames_on_rejection` | Arbitrary `u64` page count; owner 1 | For this fixture, success is required exactly for 1 through 6 pages. Every rejection preserves remaining pages and both records. Cover zero, six, seven, `u64::MAX` and arithmetic overflow. |
 
 The observed state is `remaining_pages()` and every `reservation(index)` slot in the registry. A snapshot of `remaining_pages()` is equivalent to the monotonic pool cursor **under the assumed fixed pool end**, but the harness does not inspect private byte-level representations or every possible allocator state.
 

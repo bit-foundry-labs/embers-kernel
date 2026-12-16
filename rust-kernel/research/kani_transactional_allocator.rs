@@ -145,12 +145,19 @@ mod verification {
         let before_second = frames.reservation(1);
         let pages: u64 = kani::any();
 
+        // Derive capacity from the fixture independently of allocator state.
+        let available = POOL_PAGES - initial_reservation().pages;
+        assert_eq!(before_pages, available);
         let result = frames.reserve(pages, 1);
+        assert_eq!(result.is_ok(), pages > 0 && pages <= available);
+        kani::cover!(pages == 0 && result.is_err());
+        kani::cover!(pages == available && result.is_ok());
+        kani::cover!(pages == available + 1 && result.is_err());
+        kani::cover!(pages == u64::MAX && result.is_err());
         kani::cover!(matches!(
             result,
             Err(TransactionError::Pool(ReservationError::AddressOverflow))
         ));
-        kani::cover!(result.is_ok());
         if result.is_err() {
             assert_eq!(frames.remaining_pages(), before_pages);
             assert_eq!(frames.reservation(0), before_first);
