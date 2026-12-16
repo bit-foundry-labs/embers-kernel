@@ -18,7 +18,8 @@ Pure host fixtures specifically exercise:
 - Clean 4 KiB walks: four visited paging-structure pages, all disjoint from the two candidate reservations.
 - Clean 2 MiB walks: three visited paging-structure pages and no imaginary leaf PT.
 - Deliberate collision where either candidate is the inherited CR3 root.
-- Deliberate collision where an intermediate PDE points to a candidate frame as its page-table page, even when a supposed leaf translation could otherwise look correct.
+- Complete, otherwise valid 4 KiB walks with either candidate occupying any of the four paging-structure levels: the unwrapped walker can translate both frame extents, but the reservation guard rejects before reading the conflicting table.
+- Adjacent reservations crossing a 2 MiB boundary: both page-table branches must contribute to the observed set, and a collision in the second branch must reject.
 - Existing wrong-backing, malformed PTE, supervisor permissions, MAXPHYADDR and huge-page rejection cases remain intact.
 
 **Execution:** the existing M06r workflow runs `python3 scripts/check_reserved_frame_hhdm_qmp.py --self-test` and the same live checker for `--cpu qemu64` and `--cpu max` on the matching normal-boot ISO.

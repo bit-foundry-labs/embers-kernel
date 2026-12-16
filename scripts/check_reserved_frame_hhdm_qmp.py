@@ -314,16 +314,28 @@ def self_test() -> None:
     rejected(lambda: inspect_reservations(
         samples, frame + PAGE, cells.__getitem__, 40),
         "reserved frame backs active HHDM paging structure")
-    # Check every paging-structure level and both candidates. The recording
-    # reader must never receive an address within either candidate frame.
-    for link in (None, pml4, pdpt, pd):
+    # Populate a valid walk even when a candidate is also a table page.
+    # Without the collision guard, these fixtures would translate correctly;
+    # missing cells or malformed PTEs must not explain the rejection.
+    for level in range(4):
         for collision in (frame, frame + PAGE):
-            fixture = dict(cells)
-            collision_root = root
-            if link is None:
-                collision_root = collision
-            else:
-                fixture[link] = collision | 3
+            tables = [root, 0x2000, 0x3000, 0x4000]
+            tables[level] = collision
+            fixture = {}
+            for physical, sample_va in samples:
+                for index, shift in enumerate((39, 30, 21, 12)):
+                    address = tables[index] + ((sample_va >> shift) & 511) * 8
+                    backing = tables[index + 1] if index < 3 else physical
+                    fixture[address] = backing | 3
+
+            # The unchanged walker alone accepts every path, so the newly
+            # added reservation collision guard is the reason for rejection.
+            for physical, sample_va in samples:
+                for offset in (0, PAGE - 1):
+                    assert walk_hhdm(
+                        tables[0], sample_va + offset, fixture.__getitem__, 40
+                    ) == (physical + offset, PAGE)
+
             reads = []
 
             def recording_read(address):
@@ -331,12 +343,11 @@ def self_test() -> None:
                 return fixture[address]
 
             rejected(lambda: inspect_reservations(
-                samples, collision_root, recording_read, 40),
+                samples, tables[0], recording_read, 40),
                 "reserved frame backs active HHDM paging structure")
             assert all((address & ~(PAGE - 1)) not in
                        {frame, frame + PAGE} for address in reads)
-            assert len(reads) == (0 if link is None else
-                                  (pml4, pdpt, pd).index(link) + 1)
+            assert len(reads) == level
 
     # Adjacent frames straddling a 2 MiB boundary require separate PTs.
     # The second branch must contribute to the observed table set.
