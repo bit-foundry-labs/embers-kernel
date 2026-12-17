@@ -460,7 +460,7 @@ mod tests {
                 .unwrap();
         let first_third = report.dispatches.iter().find(|(_, id)| *id == 3).unwrap().0;
         assert!(
-            first_third <= 8,
+            first_third <= 6,
             "third job waited until tick {first_third}"
         );
         assert_eq!(report.outcomes.len(), 3);
@@ -494,7 +494,7 @@ mod tests {
                     .unwrap()
                     .0;
                 assert!(
-                    first <= 8,
+                    first <= 6,
                     "pattern {pattern}, job {id}, first tick {first}"
                 );
             }
@@ -512,7 +512,7 @@ mod tests {
                 item.job.arrival = arrival;
             }
             for limit in [1_u32, 2] {
-                let candidate = jobs.len() as u32 * (limit + 1) - 1;
+                let candidate = (jobs.len() as u32 - 1) * (limit + 1);
                 for pattern in 0..patterns {
                     let mut value = pattern;
                     let mut choices = [None; 6];
@@ -549,8 +549,8 @@ mod tests {
         assert_eq!(observation.jobs[1].first_wait, None);
         assert_eq!(observation.jobs[1].longest_wait, Some(9));
         // For three jobs and a recommendation limit of two, the candidate
-        // finite-model threshold is 3 * (2 + 1) - 1 = 8 ticks.
-        assert!(observation.jobs[1].longest_wait.unwrap() > 8);
+        // finite-model threshold is (3 - 1) * (2 + 1) = 6 ticks.
+        assert!(observation.jobs[1].longest_wait.unwrap() > 6);
     }
 
     /// Recount waits one tick at a time from the dispatch and terminal trace.
