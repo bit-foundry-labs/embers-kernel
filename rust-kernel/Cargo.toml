@@ -18,8 +18,8 @@ fault-df = []
 fault-ro-write = []
 fault-nx-exec = []
 boot-ownership-smoke = []
-transition-stack-smoke = []
 descriptor-evidence = []
+transition-stack-smoke = []
 
 [dependencies]
 

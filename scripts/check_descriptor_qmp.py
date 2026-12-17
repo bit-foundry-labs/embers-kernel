@@ -6,6 +6,7 @@ kernel-owned page-table, memory-lifetime, or DMA isolation evidence.
 """
 
 import argparse
+from itertools import combinations
 import re
 import subprocess
 import tempfile
@@ -60,6 +61,10 @@ def descriptor_ranges(serial: str, loads: list[dict[str, int]]) -> dict[str, tup
               f"invalid or noncanonical {name} range")
         check(rw["vaddr"] <= base and end <= rw["vaddr"] + rw["memsz"],
               f"{name} range not completely in ELF RW LOAD")
+        # Distinct objects can share a page, but never a byte.
+        for other, (start, size) in result.items():
+            check(end <= start or start + size <= base,
+                  f"{name} overlaps {other}")
         result[name] = (base, length)
     return result
 
@@ -211,6 +216,30 @@ def self_test() -> None:
         "DESCRIPTOR: TSS bytes = 0x0000000000000067"), loads), "incorrect TSS size")
     rejected(lambda: descriptor_ranges(valid, [*loads[:2],
         {"vaddr": rw, "memsz": 2 * PAGE, "flags": 6}]), "truncated RW ELF")
+
+    def moved(name: str, address: int) -> str:
+        return valid.replace(f"{name} base = 0x{bases[name]:016x}",
+                             f"{name} base = 0x{address:016x}")
+
+    for first, second in combinations(SIZES, 2):
+        report = moved(second, bases[first])
+        rejected(lambda: descriptor_ranges(report, loads), f"{first}/{second} overlap")
+    # Test the half-open boundary in both address orders.
+    for first, second in (("GDT", "TSS"), ("TSS", "GDT")):
+        end = bases[first] + SIZES[first]
+        descriptor_ranges(moved(second, end), loads)
+        report = moved(second, end - 1)
+        rejected(lambda: descriptor_ranges(report, loads), "one-byte overlap")
+
+    for name, (base, length) in ranges.items():
+        last = base + length - 1
+        # Visit the subject first even when another object shares its page.
+        ordered = {name: ranges[name], **ranges}
+        missing = dict(cells)
+        missing[0x4000 + ((last >> 12) & 511) * 8] &= ~1
+        rejected(lambda: inspect_ranges(
+            ordered, loads, candidates, root, missing.__getitem__, 40),
+            f"{name} final page absent")
 
     corrupted = dict(cells)
     corrupted[0x4000 + ((rw + 4 * PAGE) >> 12 & 511) * 8] = 0x300003
