@@ -1,12 +1,12 @@
 # Kani research: transactional frame-allocation contracts
 
-**Status (2026-11-20):** Bounded Kani assertions and coverage **passed for the first source-complete checkpoint** `6f0f12af1c7df271aed2bef0873d6266bd205a3a` in [Kani CI run 44820387890](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/44820387890). Independent review and exact-head CI after subsequent documentation changes remain outstanding. This work is now consolidated in [draft PR #105](https://github.com/bit-foundry-labs/embers-kernel/pull/105); #106 was closed without merge.
+**Historical checkpoint (2026-11-20):** Bounded Kani assertions and coverage **passed for the first source-complete checkpoint** `6f0f12af1c7df271aed2bef0873d6266bd205a3a` in [Kani CI run 44820387890](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/44820387890). Independent review and exact-head CI after subsequent documentation changes remain outstanding. This work was merged in [PR #105](https://github.com/bit-foundry-labs/embers-kernel/pull/105); #106 was closed without merge.
 
 ## What this verifies
 
 [`kani_transactional_allocator.rs`](kani_transactional_allocator.rs) imports the exact production [`memory.rs`](../src/memory.rs) and [`frame_registry.rs`](../src/frame_registry.rs) modules. It invokes the production `claim_boot_pool_permit`, `select_boot_pool`, `TransactionalFrameAllocator::with_boot_reservation`, and `TransactionalFrameAllocator::reserve` paths. **No alternate allocator implementation, fake token constructor, or changes to privileged runtime code are used.**
 
-The harness assumes a single, aligned `USABLE` physical span starting at `MIN_PHYSICAL_ADDRESS`, containing **eight pages**; this is a *synthetic trusted input*, not proof that any real Limine span, HHDM mapping, or page-frame ownership is valid. Initial boot bookkeeping claims two pages as owner 1; six remain. Each proof harness begins independently with a fresh one-shot permit. The relevant registry sizes are one or two entries.
+The four reservation harnesses assume a single, aligned `USABLE` physical span starting at `MIN_PHYSICAL_ADDRESS`, containing **eight pages**; this is a *synthetic trusted input*, not proof that any real Limine span, HHDM mapping, or page-frame ownership is valid. Initial boot bookkeeping claims two pages as owner 1; six remain. Each proof harness begins independently with a fresh one-shot permit. The relevant registry sizes are one or two entries.
 
 | Harness | Symbolic inputs | Claims checked |
 | --- | --- | --- |
@@ -14,6 +14,14 @@ The harness assumes a single, aligned `USABLE` physical span starting at `MIN_PH
 | `accepted_reservation_consumes_exact_number_of_frames` | `1..=6` pages; owner `1..=2` | Exactly the requested pages are committed, the old boot reservation is unchanged, the new record is contiguous, in-span and matches the caller's request |
 | `full_registry_rejects_after_pool_preflight_without_consumption` | `1..=6` pages with valid owner 2; registry has one occupied slot | A request that passes pool preflight but fails registry capacity checks does not consume frames or change registry slots |
 | `full_width_page_count_cannot_consume_frames_on_rejection` | Arbitrary `u64` page count; owner 1 | For this fixture, success is required exactly for 1 through 6 pages. Every rejection preserves remaining pages and both records. Cover zero, six, seven, `u64::MAX` and arithmetic overflow. |
+
+## Boot pool selection before issuance (#123)
+
+The fifth harness, `conflicting_map_cannot_issue_a_pool_or_restore_the_permit`, uses the same primary span plus one probe page. It varies the probe index from 0 through 9, both input orders and both usable and bootloader-reclaimable probe kinds. The independent expectation is based on page membership. Indices 0 through 7 must produce `OverlappingRegions` (32 cases). At index 8 (adjacent) and 9 (gap), the original eight-page span must win and preserve the expected two-page boot reservation (8 cases). A second permit request must fail while the original permit is held and after either selection outcome.
+
+Four coverage goals exercise a coincident start, a reversed reclaimable last-page conflict, reversed usable adjacency and a reclaimable gap. The checks are sequential, with one fresh permit state per harness. They exclude concurrent schedules, unaligned spans, other region kinds and alternate issuers. The host-only duplicate-pool control in [shared_pool_host.rs](../tests/shared_pool_host.rs) deliberately bypasses this constructor to test detection after issuance. Neither experiment establishes global ownership.
+
+## Reservation observations
 
 The observed state is `remaining_pages()` and every `reservation(index)` slot in the registry. A snapshot of `remaining_pages()` is equivalent to the monotonic pool cursor **under the assumed fixed pool end**, but the harness does not inspect private byte-level representations or every possible allocator state.
 
@@ -62,9 +70,9 @@ This tests **sensitivity to one representative failure-atomicity bug**. It is no
 
 ## Research gates and follow-on decisions
 
-1. Only claim bounded allocator properties if all four exact-head harnesses pass with their intended coverage.
+1. Only claim bounded allocator properties if all five exact-head harnesses pass with their intended coverage.
 2. Check the source import paths and ensure any future `memory.rs` and `frame_registry.rs` updates trigger the Kani workflow. This is essential: a successful proof on stale code does not cover a later implementation.
-3. Keep consolidated PR #105 in draft until independent review and fresh CI are complete.
-4. Then consider whether the next most valuable experiment is the M06 page-table frame *lifetime* boundary, not a third symbolic reservation wrapper.
+3. Review the four historical harnesses and the new selection harness separately. The original CI run predates the selection check.
+4. Keep the hardware transition blocked under #110. No harness authenticates the boot map or establishes translation lifetime.
 
 Further sources: [official Kani documentation](https://model-checking.github.io/kani/), [Embers architecture-security draft #103](https://github.com/bit-foundry-labs/embers-kernel/pull/103), [M06 physical frame inventory](../../rust-kernel/M06E_TRANSACTIONAL_RESERVATIONS.md), [M06 paging prerequisites](../../docs/PAGING_TRANSITION_V1.md).
