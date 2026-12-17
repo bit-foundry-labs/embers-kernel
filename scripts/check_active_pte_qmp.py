@@ -328,10 +328,41 @@ def pack_extent(index, segment, frames):
 CAPTURE = struct.Struct("<32s16sQQ")
 
 
-def verify_capture(checker, expected, rows, status):
-    result = subprocess.run([checker], input=expected + rows, timeout=10, check=False)
+def verify_capture(checker, expected, rows, status, case):
+    result = subprocess.run([checker], input=expected + b"".join(rows),
+                            capture_output=True, timeout=10, check=False)
     check(result.returncode == status,
-          f"LOAD validator returned {result.returncode}, expected {status}")
+          f"{case}: LOAD validator returned {result.returncode}, expected {status}: "
+          f"{result.stderr[:256]!r}")
+    if status == 3:
+        check(result.stderr.strip() == b"LOAD mismatch: Backing",
+              f"{case}: unexpected rejection: {result.stderr[:256]!r}")
+
+
+def check_capture_controls(checker, expected, rows, previous):
+    """Change only host copies. Each live LOAD must be checked independently."""
+    check(len(rows) == 3, "expected exactly three LOAD records")
+    verify_capture(checker, expected, rows, 0, "current boot")
+    for i, row in enumerate(rows):
+        for field, offset in (("digest", 0), ("boot", 32), ("sample", 48), ("root", 56)):
+            mixed = list(rows)
+            mixed[i] = bytearray(row)
+            mixed[i][offset] ^= 1
+            verify_capture(checker, expected, mixed, 2, f"LOAD {i} changed {field}")
+
+        # The final u64 is the last physical frame. Preserve alignment and
+        # all identity fields so only the backing comparison can reject it.
+        wrong = list(rows)
+        frame, = struct.unpack_from("<Q", row, len(row) - 8)
+        wrong[i] = row[:-8] + struct.pack("<Q", frame + PAGE)
+        verify_capture(checker, expected, wrong, 3, f"LOAD {i} wrong final frame")
+
+    if previous is not None:
+        verify_capture(checker, expected, previous, 2, "whole previous boot")
+        for i, old in enumerate(previous):
+            mixed = list(rows)
+            mixed[i] = old
+            verify_capture(checker, expected, mixed, 2, f"LOAD {i} previous boot")
 
 
 def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
@@ -358,18 +389,10 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
             boot = uuid.uuid4()
             expected, rows = capture_once(cpu, disk, loads, feature_stack, boot, digest,
                                           hashlib.sha256(packaged).digest())
-            verify_capture(checker, expected, rows, 0)
-            # Corrupt only one row, one identity field at a time. A short
-            # record or verifier crash must not count as an identity rejection.
-            for offset in (0, 32, 48, 56):
-                mixed = bytearray(rows)
-                mixed[offset] ^= 1
-                verify_capture(checker, expected, mixed, 2)
-            if previous is not None:
-                # Use the original bytes without relabeling them for this launch.
-                verify_capture(checker, expected, previous, 2)
+            check_capture_controls(checker, expected, rows, previous)
             previous = rows
-        print(f"PASS: {cpu} inherited LOADs matched twice; prior boot replay and four identity mutations rejected")
+        print(f"PASS: {cpu} inherited LOADs matched twice; whole and three single-LOAD replays rejected")
+        print("  Each boot rejected 12 identity changes and three incorrect final frames")
         print("  Partial evidence only. No replacement root or transition approval.")
 
 
@@ -462,14 +485,14 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest):
             # The observation uses the ISO digest, QMP UUID, CR3 and walked frames.
             expected = CAPTURE.pack(digest, boot.bytes, sample, observed & FRAME_MASK)
             identity = CAPTURE.pack(packaged_digest, live_boot.bytes, sample, root)
-            rows = bytearray()
+            rows = []
             for i, (segment, result) in enumerate(zip(loads, results, strict=True)):
                 first = candidates[i][0] & FRAME_MASK
                 last = (candidates[i][1] - 1) & FRAME_MASK
                 expected += pack_extent(i, segment, range(first, last + PAGE, PAGE))
-                rows += identity + pack_extent(i, segment, result["frames"])
+                rows.append(identity + pack_extent(i, segment, result["frames"]))
             print(f"  ELF SHA256={digest.hex()} boot={boot} sample={sample:016x} root={root:#x}")
-            return expected, bytes(rows)
+            return expected, tuple(rows)
         finally:
             if monitor is not None:
                 monitor.close()
