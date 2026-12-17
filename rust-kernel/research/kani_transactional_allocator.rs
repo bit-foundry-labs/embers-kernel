@@ -49,6 +49,55 @@ mod verification {
         }
     }
 
+    // Compare the selector with a page-index oracle on two aligned spans.
+    // The second span is one page and may be usable or bootloader-reclaimable.
+    #[kani::proof]
+    fn conflicting_map_cannot_issue_a_pool_or_restore_the_permit() {
+        use super::memory::{MapError, BOOTLOADER_RECLAIMABLE_KIND};
+
+        let offset: u8 = kani::any();
+        kani::assume(offset <= 9);
+        let reversed: bool = kani::any();
+        let reclaimable: bool = kani::any();
+        let primary = Region {
+            base: BASE,
+            length: POOL_PAGES * PAGE_BYTES,
+            kind: USABLE_KIND,
+        };
+        let probe = Region {
+            base: BASE + u64::from(offset) * PAGE_BYTES,
+            length: PAGE_BYTES,
+            kind: if reclaimable {
+                BOOTLOADER_RECLAIMABLE_KIND
+            } else {
+                USABLE_KIND
+            },
+        };
+        let map = if reversed {
+            [probe, primary]
+        } else {
+            [primary, probe]
+        };
+
+        let permit = claim_boot_pool_permit().unwrap();
+        assert!(claim_boot_pool_permit().is_none());
+        let selected = select_boot_pool(permit, &map, 1);
+        if u64::from(offset) < POOL_PAGES {
+            assert!(matches!(selected, Err(MapError::OverlappingRegions)));
+            kani::cover!(offset == 0 && !reclaimable);
+            kani::cover!(offset == 7 && reclaimable && reversed);
+        } else {
+            let pool = selected.unwrap();
+            assert_eq!(pool.remaining(), POOL_PAGES);
+            let frames = TransactionalFrameAllocator::<1>::with_boot_reservation(pool).unwrap();
+            assert_eq!(frames.reservation(0), Some(initial_reservation()));
+            assert_eq!(frames.remaining_pages(), POOL_PAGES - 2);
+            kani::cover!(offset == 8 && reversed && !reclaimable);
+            kani::cover!(offset == 9 && reclaimable);
+        }
+        assert!(claim_boot_pool_permit().is_none());
+    }
+
     #[kani::proof]
     fn rejection_preserves_pool_and_every_exposed_slot() {
         let mut frames = allocator::<2>();
