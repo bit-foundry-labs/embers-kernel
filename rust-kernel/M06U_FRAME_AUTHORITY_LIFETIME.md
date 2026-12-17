@@ -1,20 +1,20 @@
 # M06u: Physical-frame authority and lifetime contract
 
-**Status (2026-11-20):** Host-only research state machine and design gate. **No physical frame is actually claimed, initialized, mapped, activated, retired, or released by this PR.** No new `unsafe`, page-table writes, guest memory access, CR3 change, external crate, or production kernel integration.
+**Status (2026-12-16):** Host-only research state machine and design gate. **No physical frame is actually claimed, initialized, mapped, activated, retired, or released by this PR.** No new `unsafe`, page-table writes, guest memory access, CR3 change, external crate, or production kernel integration.
 
 ## Why this milestone exists
 
 The boot loader's region descriptions, a numeric `FrameReservation`, HHDM address arithmetic, and QEMU evidence of a mapping are **not interchangeable with authority to use physical memory**. Existing Embers paths deliberately separate these claims:
 
-- `memory.rs` selects a usable numeric pool under a one-shot BSP permit; `frame_registry.rs` records checked reservations. Bounded Kani pilots [#105](https://github.com/bit-foundry-labs/embers-kernel/pull/105) and [#106](https://github.com/bit-foundry-labs/embers-kernel/pull/106) explore failure atomicity, not authenticated ownership.
-- [#107](https://github.com/bit-foundry-labs/embers-kernel/pull/107) proposes an owned copy of Limine's numeric memory classifications so references to reclaimable bootloader buffers can eventually be dropped.
+- `memory.rs` selects a usable numeric pool under a one-shot BSP permit; `frame_registry.rs` records checked reservations. Merged [#105](https://github.com/bit-foundry-labs/embers-kernel/pull/105) checks failure atomicity under bounded sequential assumptions. Physical ownership remains unverified.
+- [#107](https://github.com/bit-foundry-labs/embers-kernel/pull/107) retains an owned copy of Limine's numeric memory classifications so references to reclaimable bootloader buffers can eventually be dropped.
 - [#81](https://github.com/bit-foundry-labs/embers-kernel/pull/81) observes two RSP-adjacent points; [#82](https://github.com/bit-foundry-labs/embers-kernel/pull/82) explores a BSS stack switch **under inherited CR3**.
-- [#83](https://github.com/bit-foundry-labs/embers-kernel/pull/83) and stacked [#108](https://github.com/bit-foundry-labs/embers-kernel/pull/108) observe HHDM backing and disjointness from **visited** active page-table pages; these are not complete alias, lifetime, or DMA proofs.
+- [#83](https://github.com/bit-foundry-labs/embers-kernel/pull/83) and [#108](https://github.com/bit-foundry-labs/embers-kernel/pull/108) observe HHDM backing and disjointness from **visited** active page-table pages; these are not complete alias, lifetime, or DMA proofs.
 - Draft [#66](https://github.com/bit-foundry-labs/embers-kernel/pull/66) always blocks its mock CR3 transition because a real table builder and stack-survival evidence do not exist. This change **does not unlock #66**.
 
 ## The proposed monotonic lifecycle (two terminal branches)
 
-The host model in [`research/frame_lifetime_contract.rs`](research/frame_lifetime_contract.rs) records one numeric span and its intended role (page table or transition stack). Its phases are:
+The host model in [`research/frame_lifetime_contract.rs`](research/frame_lifetime_contract.rs) records one numeric span and its intended role (page table or transition stack). The model has seven phases. From `Retired`, a frame can reach either `Quiesced` or `Quarantined`. Both are terminal.
 
 | Phase | Meaning and required next-gate evidence | Forbidden assumption |
 | --- | --- | --- |
@@ -26,7 +26,7 @@ The host model in [`research/frame_lifetime_contract.rs`](research/frame_lifetim
 | **Quiesced** | Asserted CPU and device translation quiescence and drained references | Even this host state has **no release or reuse operation** |
 | **Quarantined** | Retired frame permanently excluded from reuse in the proposed lifecycle, including when a device hangs or evidence is missing | Quarantine is containment, not proof that old references or DMA have stopped |
 
-Every `advance()` rejects the wrong phase **before** considering evidence and leaves the original record unchanged if a guard is missing. Numeric span construction rejects arithmetic overflow, unaligned addresses and overlap against the supplied exclusions. Neither terminal branch (`Quiesced` or `Quarantined`) has an outgoing `advance()` step, and the model issues no Rust pointer. However, `FrameRecord` has public fields and is `Copy`: callers can construct or alter a record's phase or retain earlier copies. The API therefore does not enforce monotonicity, unique ownership, irreversible quarantine, or prevention of reuse.
+Every `advance()` rejects the wrong phase **before** considering evidence and leaves the original record unchanged if a guard is missing. Span construction rejects arithmetic overflow and unaligned addresses. Candidate selection checks overlap against the supplied exclusions. Neither terminal branch (`Quiesced` or `Quarantined`) has an outgoing `advance()` step, and the model issues no Rust pointer. However, `FrameRecord` has public fields and is `Copy`: callers can construct or alter a record's phase or retain earlier copies. The API therefore does not enforce monotonicity, unique ownership, irreversible quarantine, or prevention of reuse.
 
 **All `ClaimedEvidence` fields are deliberately caller-forgeable and untrusted.** This is a *requirements model*, not the future runtime API. The real implementation must replace each boolean with proven/enforced invariants tied to the sole allocator, actual translations and memory ownership. It must not wire this toy model into the boot path or let an AI/policy agent supply trusted proof flags.
 
