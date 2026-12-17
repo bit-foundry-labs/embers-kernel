@@ -8,6 +8,55 @@ import tempfile
 root = Path(__file__).resolve().parent.parent
 memory_path = root / "rust-kernel" / "src" / "memory.rs"
 
+
+def missing_pool_method(status, stderr):
+    """Accept only rustc's ordinary single missing-method failure."""
+    if status != 1:
+        return False
+    errors = []
+    for line in stderr.splitlines():
+        try:
+            diagnostic = json.loads(line)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(diagnostic, dict):
+            return False
+        if diagnostic.get("level") in ("warning", "note", "help", "failure-note"):
+            continue
+        if diagnostic.get("level") != "error":
+            return False
+        errors.append(diagnostic)
+    # rustc can emit a final uncoded error summarizing the primary error.
+    if (len(errors) == 2 and errors[1].get("code") is None
+            and errors[1].get("message") == "aborting due to 1 previous error"):
+        errors.pop()
+    if len(errors) != 1:
+        return False
+    code = errors[0].get("code")
+    message = errors[0].get("message")
+    return (isinstance(code, dict) and code.get("code") == "E0599"
+            and isinstance(message, str) and "no method named `pool_mut`" in message)
+
+
+def check_diagnostic_filter():
+    primary = json.dumps({"level": "error", "code": {"code": "E0599"},
+                          "message": "no method named `pool_mut` found"})
+    summary = json.dumps({"level": "error", "code": None,
+                          "message": "aborting due to 1 previous error"})
+    extra = json.dumps({"level": "error", "code": None, "message": "unexpected failure"})
+    valid = primary + "\n" + summary
+    if not missing_pool_method(1, valid):
+        raise SystemExit("rejected expected rustc summary")
+    for status, output in [(0, valid), (-9, valid), (101, valid), (1, primary + "\n" + extra),
+                           (1, primary + "\n" + primary), (1, valid + "\nmalformed"),
+                           (1, primary.replace("pool_mut", "clone")), (1, summary)]:
+        if missing_pool_method(status, output):
+            raise SystemExit("accepted unexpected compiler result")
+    print("pool_mut: diagnostic controls passed")
+
+
+check_diagnostic_filter()
+
 with tempfile.TemporaryDirectory() as directory:
     temporary = Path(directory)
     prefix = '#[path = ' + json.dumps(str(memory_path)) + ']\nmod memory;\n'
@@ -61,13 +110,8 @@ fn access(allocator: &mut frame_registry::TransactionalFrameAllocator<16>) -> &m
     print("pool_mut: compiled with boot-ownership-smoke")
 
     normal = compile_access()
-    if normal.returncode == 0:
-        raise SystemExit("pool_mut unexpectedly available without boot-ownership-smoke")
-    diagnostics = [json.loads(line) for line in normal.stderr.splitlines()]
-    errors = [d for d in diagnostics if d.get("level") == "error" and d.get("code")]
-    if (len(errors) != 1 or errors[0]["code"]["code"] != "E0599"
-            or "no method named `pool_mut`" not in errors[0]["message"]):
-        raise SystemExit("expected missing pool_mut method:\n" + normal.stderr)
+    if not missing_pool_method(normal.returncode, normal.stderr):
+        raise SystemExit(f"expected missing pool_mut method (exit {normal.returncode}):\n" + normal.stderr)
     print("pool_mut: rejected E0599 without boot-ownership-smoke")
 
     guard = '#[cfg(feature = "boot-ownership-smoke")]'
