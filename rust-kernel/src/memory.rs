@@ -269,20 +269,39 @@ mod tests {
         );
     }
 
-    #[test]
-    fn concurrent_claims_have_one_winner_and_failure_consumes_permit() {
+    // This test alone consumes the production static in each host test binary.
+    // Release all callers together, then join every worker before validation.
+    fn contended_claims() -> Vec<BootPoolPermit> {
+        use std::sync::{Arc, Barrier};
         use std::thread;
 
-        let threads: Vec<_> = (0..8)
-            .map(|_| thread::spawn(claim_boot_pool_permit))
+        const CALLERS: usize = 8;
+        let start = Arc::new(Barrier::new(CALLERS));
+        let workers: Vec<_> = (0..CALLERS)
+            .map(|_| {
+                let start = Arc::clone(&start);
+                thread::spawn(move || {
+                    start.wait();
+                    claim_boot_pool_permit()
+                })
+            })
             .collect();
-        let mut permits: Vec<_> = threads
+        workers
             .into_iter()
-            .filter_map(|thread| thread.join().unwrap())
-            .collect();
+            .filter_map(|worker| worker.join().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn concurrent_claims_have_one_winner_and_failure_consumes_permit() {
+        let mut permits = contended_claims();
         assert_eq!(permits.len(), 1);
         let permit = permits.pop().unwrap();
+        assert_eq!(claim_boot_pool_permit(), None);
+
+        // Only the permit is contested. Map parsing stays single-threaded.
         assert_eq!(select_boot_pool(permit, &[], 1), Err(MapError::EmptyMap));
+        assert!(contended_claims().is_empty());
         assert_eq!(claim_boot_pool_permit(), None);
     }
 
