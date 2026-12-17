@@ -8,6 +8,20 @@ We're investigating what the kernel should control when applications and AI agen
 
 [Start learning](docs/learning/README.md) · [Validation Lab](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site) · [Contribute](CONTRIBUTING.md) · [Research roadmap](docs/CONTRIBUTOR_ROADMAP.md) · [Open issues](https://github.com/bit-foundry-labs/embers-kernel/issues) · [Contributor launch milestone](https://github.com/bit-foundry-labs/embers-kernel/issues/24)
 
+## Independent reviewers wanted
+
+Embers is at a particularly consequential stage: we can boot our own Rust kernel, but we are still establishing the evidence needed to take ownership of its page tables safely. We are looking for systems engineers, security researchers and curious contributors who enjoy finding the counterexample that a passing test missed.
+
+| Review area | Concrete starting point | Question to investigate |
+| --- | --- | --- |
+| x86-64 paging and exception safety | [#80](https://github.com/bit-foundry-labs/embers-kernel/pull/80), [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) | Are the live descriptor and IST stack mappings sufficiently observed and protected? |
+| Rust memory ownership and concurrency | [#105](https://github.com/bit-foundry-labs/embers-kernel/pull/105), [#123](https://github.com/bit-foundry-labs/embers-kernel/pull/123), [#124](https://github.com/bit-foundry-labs/embers-kernel/pull/124) | Can allocation, rejection or concurrent admission violate an ownership invariant? |
+| Formal methods and capability security | [#111](https://github.com/bit-foundry-labs/embers-kernel/pull/111), [#113](https://github.com/bit-foundry-labs/embers-kernel/pull/113) | Which assumptions separate the finite models from a real revocation protocol? |
+| Evidence integrity and test design | [#126](https://github.com/bit-foundry-labs/embers-kernel/pull/126) | Can incomplete, stale or mutually consistent but incorrect observations pass the checks? |
+| Scheduling research | [#119](https://github.com/bit-foundry-labs/embers-kernel/pull/119) | What adversarial workloads expose the limits of the deterministic baselines? |
+
+A focused source review, reproducible counterexample or critique of a verification harness is valuable even without a code contribution. Some merged research changes were maintainer/self-reviewed rather than independently reviewed; retrospective review is welcome. Check the current [open PRs](https://github.com/bit-foundry-labs/embers-kernel/pulls) and [review standard](docs/CODE_REVIEW_STANDARD.md) before starting. No physical hardware or repository write access is required.
+
 ## Validation Lab
 
 [![Preview of the Embers Kernel Validation Lab](docs/assets/validation-lab-preview.svg)](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site)
@@ -42,7 +56,24 @@ The default branch **boots a freestanding Rust `no_std` kernel in headless QEMU*
 
 A passing QEMU or host-test check proves only the tested milestone. It does **not** establish hardware isolation, kernel-level capability enforcement, production security, scheduler superiority, or a functioning AI operating system.
 
-**Next proposed engineering boundary:** [M06 page-table transition contract](docs/PAGING_TRANSITION_V1.md) specifies the required memory mappings, frame reservations, failure behavior, and QEMU evidence before Embers can safely replace Limine's page-table root. It is a review proposal, not a completed milestone.
+**Current engineering boundary:** [M06 page-table transition contract](docs/PAGING_TRANSITION_V1.md) specifies the required memory mappings, frame reservations, failure behavior, and QEMU evidence before Embers can safely replace Limine's page-table root. It is a review proposal, not a completed milestone.
+
+### Recent research and validation progress (December 17, 2026)
+
+The following changes have merged. Their evidence classes are deliberately separated from implemented kernel functionality.
+
+| Area | Accomplishment | Evidence boundary |
+| --- | --- | --- |
+| Live paging observations | GDT, IDT, TSS and IST1 mapping observations in paused QEMU ([#80](https://github.com/bit-foundry-labs/embers-kernel/pull/80)) | Inherited mappings only; not a page-table transition or independent security review |
+| Physical-frame accounting | Bounded Kani checks of allocation invariants and shared registry/ledger accounting ([#105](https://github.com/bit-foundry-labs/embers-kernel/pull/105), [#123](https://github.com/bit-foundry-labs/embers-kernel/pull/123)) | Host verification under finite harness assumptions |
+| Boot admission | Concurrent host test of the production one-shot boot permit ([#124](https://github.com/bit-foundry-labs/embers-kernel/pull/124)) | Sampled schedules, not a weak-memory proof |
+| Paging failure cases | Staged-entry failures, inherited-frame collision checks and synthetic dual-root IST1 mapping checks ([#102](https://github.com/bit-foundry-labs/embers-kernel/pull/102), [#108](https://github.com/bit-foundry-labs/embers-kernel/pull/108), [#125](https://github.com/bit-foundry-labs/embers-kernel/pull/125)) | Host tests, not live root replacement |
+| Frame lifetime | Fail-closed lifetime requirements and stale CPU acknowledgment tests ([#109](https://github.com/bit-foundry-labs/embers-kernel/pull/109), [#122](https://github.com/bit-foundry-labs/embers-kernel/pull/122)) | Abstract evidence gates; no safe hardware reclamation established |
+| Capability protocols | TLA+ mutation checks for revocation guards and Rust stale-handle/delegation experiments ([#111](https://github.com/bit-foundry-labs/embers-kernel/pull/111), [#113](https://github.com/bit-foundry-labs/embers-kernel/pull/113)) | Finite models, not kernel-enforced capabilities |
+| Rust validation tooling | Dependency-free ELF program-header parser pilot ([#118](https://github.com/bit-foundry-labs/embers-kernel/pull/118)) | Host tooling; existing validators remain |
+| Deterministic scheduling | Round-robin and FCFS baselines, bounded recommendation streaks and finite waiting observations ([#119](https://github.com/bit-foundry-labs/embers-kernel/pull/119)) | Synthetic host workloads, not a runtime scheduler or general fairness proof |
+
+**Current frontier:** M06 pre-write integration. [PR #126](https://github.com/bit-foundry-labs/embers-kernel/pull/126) is open at this snapshot and investigates mixed-boot and incomplete mapping inventories using synthetic captures. Physical writes and CR3 replacement remain blocked; coherent capture provenance, actual frame authority and mapping lifetimes require further evidence. Follow [issue #110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) for the live integration status.
 
 ## Boot Embers in headless QEMU
 
