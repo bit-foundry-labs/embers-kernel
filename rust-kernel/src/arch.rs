@@ -174,15 +174,18 @@ pub unsafe fn install() {
             out("rax") _,
             options(preserves_flags)
         );
+        // Segment loads read the GDT and can set descriptor accessed bits.
+        // LTR also sets the TSS descriptor busy bit via a locked update.
+        // Both blocks must expose those memory effects to the compiler.
         asm!(
             "mov ax, 0x10",
             "mov ds, ax",
             "mov es, ax",
             "mov ss, ax",
             out("ax") _,
-            options(nomem, nostack, preserves_flags)
+            options(nostack, preserves_flags)
         );
-        asm!("ltr ax", in("ax") GDT_TSS, options(nomem, nostack, preserves_flags));
+        asm!("ltr ax", in("ax") GDT_TSS, options(nostack, preserves_flags));
 
         let idt = addr_of_mut!(IDT).cast::<IdtGate>();
         write_volatile(idt.add(6), IdtGate::interrupt(embers_ud_stub as usize, 0));
