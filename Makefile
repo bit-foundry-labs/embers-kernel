@@ -72,6 +72,8 @@ rust-frame-registry-test:
 	mkdir -p build
 	cd rust-kernel && rustc --edition=2021 --test tests/frame_registry_host.rs -o ../build/embers-frame-registry-tests
 	./build/embers-frame-registry-tests
+	cd rust-kernel && rustc --edition=2021 --test --cfg 'feature="boot-ownership-smoke"' tests/shared_pool_host.rs -o ../build/embers-shared-pool-tests
+	./build/embers-shared-pool-tests
 # Host-only page-entry and page-walk research; no hardware mappings.
 .PHONY: rust-paging-research-test
 rust-paging-research-test:
