@@ -24,6 +24,12 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --release --offline -- -D warnings
           cargo clippy --release --offline --features boot-ownership-smoke -- -D warnings
+      - name: Test the host-only M06 frame lifetime model
+        run: |
+          # Host-only model: compile and execute its real negative tests.
+          (cd rust-kernel && rustfmt --edition=2021 --check research/frame_lifetime_contract.rs)
+          (cd rust-kernel && clippy-driver --edition=2021 --test research/frame_lifetime_contract.rs -D warnings -o /tmp/embers-m06-lifetime-gate)
+          /tmp/embers-m06-lifetime-gate --nocapture
       - name: Test M04 map and M05 ownership invariants on host
         run: |
           make rust-memory-test
