@@ -369,3 +369,114 @@ fn unknown_alias_in_other_branch_is_rejected() {
         assert_eq!(tables[1].entry(2), Some(0x4003));
     }
 }
+
+// A synthetic 16 KiB IST1 extent within one leaf table. Both roots must
+// agree with the fixture independently. The walker cannot check NX, aliases,
+// hardware descriptor state, frame ownership, or safe root activation.
+mod stack_survival {
+    use super::*;
+
+    const BASE: u64 = 0xffff_ffff_8000_0000;
+    const PAGE: u64 = 4096;
+    const BYTES: u64 = 4 * PAGE;
+    // Deliberately noncontiguous to catch a check that assumes a linear run.
+    const FRAMES: [u64; 5] = [0x21000, 0x35000, 0x29000, 0x47000, 0x31000];
+
+    fn stack_root(root: u64) -> Hierarchy {
+        let mut h = hierarchy(BASE, EMPTY);
+        let slots = indices(BASE).unwrap();
+        h.table_addresses = [root, root + PAGE, root + 2 * PAGE, root + 3 * PAGE];
+        for (level, slot) in slots.into_iter().take(3).enumerate() {
+            h.tables[level][slot].target = h.table_addresses[level + 1];
+        }
+        for (slot, target) in FRAMES.into_iter().enumerate() {
+            h.tables[3][slot] = Entry {
+                target,
+                present: true,
+                writable: true,
+                user: false,
+            };
+        }
+        h
+    }
+
+    // Check the first and last live byte in each intersected page. The
+    // exclusive stack top is never itself a required byte.
+    fn covers_stack(h: &Hierarchy, start: u64) -> bool {
+        let end = start + BYTES;
+        let mut first = start;
+        while first < end {
+            let page = (first - BASE) / PAGE;
+            let next = (BASE + (page + 1) * PAGE).min(end);
+            for va in [first, next - 1] {
+                let expected = FRAMES[page as usize] + va % PAGE;
+                if h.translate(va, true, false) != Ok(expected)
+                    || h.translate(va, false, true) != Err(WalkError::UserDenied)
+                {
+                    return false;
+                }
+            }
+            first = next;
+        }
+        true
+    }
+
+    #[test]
+    fn either_root_can_break_stack_survival_on_any_live_page() {
+        for offset in [0, 16, PAGE - 16] {
+            let start = BASE + offset;
+            let mut roots = [stack_root(0x1000), stack_root(0x9000)];
+            let valid = |pair: &[Hierarchy; 2]| pair.iter().all(|h| covers_stack(h, start));
+            assert!(valid(&roots));
+            for side in 0..2 {
+                for slot in 0..5 {
+                    let saved = roots[side].tables[3][slot];
+                    let outside = offset == 0 && slot == 4;
+                    for fault in [
+                        EMPTY,
+                        Entry {
+                            target: 0x55000,
+                            ..saved
+                        },
+                        Entry {
+                            writable: false,
+                            ..saved
+                        },
+                        Entry {
+                            user: true,
+                            ..saved
+                        },
+                    ] {
+                        roots[side].tables[3][slot] = fault;
+                        assert_eq!(
+                            valid(&roots),
+                            outside,
+                            "offset={offset} side={side} slot={slot} fault={fault:?}"
+                        );
+                    }
+                    roots[side].tables[3][slot] = saved;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matching_wrong_backing_and_read_only_ancestors_fail() {
+        let start = BASE + 16;
+        let mut old = stack_root(0x1000);
+        let mut candidate = stack_root(0x9000);
+        let interior = BASE + 2 * PAGE;
+        for (level, slot) in indices(interior).unwrap().into_iter().take(3).enumerate() {
+            candidate.tables[level][slot].writable = false;
+            assert!(!covers_stack(&candidate, start));
+            candidate.tables[level][slot].writable = true;
+        }
+        assert!(covers_stack(&candidate, start));
+        old.tables[3][2].target = 0x55000;
+        candidate.tables[3][2].target = 0x55000;
+        assert_eq!(old.translate(interior, true, false), Ok(0x55000));
+        assert_eq!(candidate.translate(interior, true, false), Ok(0x55000));
+        assert!(!covers_stack(&old, start));
+        assert!(!covers_stack(&candidate, start));
+    }
+}
