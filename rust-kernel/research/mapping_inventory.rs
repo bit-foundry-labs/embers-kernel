@@ -1,10 +1,24 @@
 //! Host-only inventory consistency check for #110. The expected capture and
-//! frame lists must come from outside the observations. These synthetic labels
-//! are not authenticated and no live capture or switch is authorized here.
+//! frame lists must come from outside the observations. Labels are not authenticated.
+//! A partial live check cannot satisfy the two-root transition inventory.
+#[cfg(test)]
 use super::indices;
+#[cfg(not(test))]
+#[allow(dead_code)]
+mod page_walk;
+#[cfg(not(test))]
+use page_walk::indices;
+#[cfg(not(test))]
+mod load_capture;
+
+#[cfg(not(test))]
+fn main() -> std::process::ExitCode {
+    load_capture::run()
+}
 
 const PAGE: u64 = 4096;
 // One extent per role in this fixture. Real inventories can need more.
+#[cfg(test)]
 const ROLES: [&str; 14] = [
     "text",
     "rodata",
@@ -25,7 +39,7 @@ const ROLES: [&str; 14] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Capture {
     elf_sha256: [u8; 32],
-    boot: u64,
+    boot: u128,
     sample: u64,
     inherited_root: u64,
 }
@@ -69,18 +83,36 @@ fn complete(e: &Extent) -> bool {
         && e.frames.iter().copied().all(frame_base)
 }
 
+#[cfg(test)]
 fn validate(
     expected: Capture,
     candidate: u64,
     required: &[Extent],
     rows: &[Observation],
 ) -> Result<(), Reject> {
-    let roots = [expected.inherited_root, candidate];
+    if expected.inherited_root == candidate || !frame_base(candidate) {
+        return Err(Reject::Identity);
+    }
+    check_rows(
+        expected,
+        &[expected.inherited_root, candidate],
+        &ROLES,
+        required,
+        rows,
+    )
+}
+
+fn check_rows(
+    expected: Capture,
+    roots: &[u64],
+    roles: &[&str],
+    required: &[Extent],
+    rows: &[Observation],
+) -> Result<(), Reject> {
     if expected.boot == 0
         || expected.sample == 0
         || expected.elf_sha256 == [0; 32]
-        || roots[0] == roots[1]
-        || !roots.into_iter().all(frame_base)
+        || !frame_base(expected.inherited_root)
         || rows
             .iter()
             .any(|r| r.capture != expected || !roots.contains(&r.root))
@@ -88,10 +120,10 @@ fn validate(
         return Err(Reject::Identity);
     }
     // Exact counts plus one match per key exclude duplicates and unknown roles.
-    if required.len() != ROLES.len() || rows.len() != 2 * ROLES.len() {
+    if required.len() != roles.len() || rows.len() != roots.len() * roles.len() {
         return Err(Reject::Inventory);
     }
-    for role in ROLES {
+    for &role in roles {
         let spec = required
             .iter()
             .find(|e| e.role == role)
@@ -99,7 +131,7 @@ fn validate(
         if !complete(spec) {
             return Err(Reject::Extent);
         }
-        for root in roots {
+        for &root in roots {
             let row = rows
                 .iter()
                 .find(|r| r.root == root && r.extent.role == role)
@@ -116,14 +148,17 @@ fn validate(
     Ok(())
 }
 
+#[cfg(test)]
 const CAPTURE: Capture = Capture {
     elf_sha256: [0x42; 32],
     boot: 7,
     sample: 2,
     inherited_root: 0x1000,
 };
+#[cfg(test)]
 const CANDIDATE: u64 = 0x9000;
 
+#[cfg(test)]
 fn fixture() -> (Vec<Extent>, Vec<Observation>) {
     let mut specs = Vec::new();
     let mut rows = Vec::new();
