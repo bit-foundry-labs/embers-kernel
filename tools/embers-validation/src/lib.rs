@@ -56,6 +56,7 @@ pub fn validate_kernel_entry(data: &[u8]) -> Result<(), Error> {
     }
     let text = parse_loads(data)?[0];
     let entry = u64_at(data, 24)?;
+    let mut found = false;
     for i in 0..count {
         let section = shoff + i * 64;
         if u32_at(data, section + 4)? != 2 {
@@ -90,7 +91,8 @@ pub fn validate_kernel_entry(data: &[u8]) -> Result<(), Error> {
             if &tail[..length] == b"kernel_entry" {
                 let index = usize::from(u16_at(symbol, 6)?);
                 let value = u64_at(symbol, 8)?;
-                if index == 0
+                if found
+                    || index == 0
                     || index >= count
                     || index >= 0xff00
                     || symbol[4] != 0x12
@@ -112,11 +114,11 @@ pub fn validate_kernel_entry(data: &[u8]) -> Result<(), Error> {
                 {
                     return Err(Error::Symbol);
                 }
-                return Ok(());
+                found = true;
             }
         }
     }
-    Err(Error::Symbol)
+    found.then_some(()).ok_or(Error::Symbol)
 }
 
 /// Check the byte markers required by the existing Python kernel ELF check.
@@ -249,7 +251,8 @@ pub fn parse_loads(data: &[u8]) -> Result<[LoadSegment; 3], Error> {
             return Err(Error::SharedLoadPage);
         }
     }
-    if entry < loads[0].vaddr || u128::from(entry) >= end(loads[0].vaddr, loads[0].memsz) {
+    // The zero-filled tail contains no entry instruction from the ELF file.
+    if entry < loads[0].vaddr || u128::from(entry) >= end(loads[0].vaddr, loads[0].filesz) {
         return Err(Error::Entry);
     }
     Ok(loads)
@@ -264,7 +267,7 @@ pub struct PhysicalCandidate {
 }
 
 fn serial_base(serial: &str, kind: &str) -> Result<u64, Error> {
-    let prefix = format!("ADDRESS: executable {kind} base = 0x");
+    let prefix = format!("ADDRESS: executable {kind} base");
     let mut value = None;
     // Match Python str.splitlines() for the independent reference check.
     for line in serial
@@ -277,13 +280,14 @@ fn serial_base(serial: &str, kind: &str) -> Result<u64, Error> {
         })
         .map(str::trim)
     {
-        if let Some(hex) = line.strip_prefix(&prefix) {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let hex = rest.strip_prefix(" = 0x").ok_or(Error::SerialMetadata)?;
             if hex.len() != 16
                 || !hex
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             {
-                continue;
+                return Err(Error::SerialMetadata);
             }
             let parsed = u64::from_str_radix(hex, 16).map_err(|_| Error::SerialMetadata)?;
             if value.replace(parsed).is_some() {
@@ -425,6 +429,50 @@ mod tests {
                 Err(Error::Symbol),
                 "offset {offset}"
             );
+        }
+    }
+
+    #[test]
+    fn entry_requires_file_backing() {
+        let mut data = entry_fixture();
+        // The fixture entry is at offset 16 in the executable segment.
+        put(&mut data, 64 + 32, &17_u64.to_le_bytes());
+        assert_eq!(validate_kernel_entry(&data), Ok(()));
+        for size in [16_u64, 0] {
+            put(&mut data, 64 + 32, &size.to_le_bytes());
+            assert_eq!(parse_loads(&data), Err(Error::Entry));
+            assert_eq!(validate_kernel_entry(&data), Err(Error::Entry));
+        }
+    }
+
+    #[test]
+    fn reject_duplicate_entry_symbols_in_either_order() {
+        let mut data = entry_fixture();
+        let first = 0x600 + 24;
+        let second = first + 24;
+        put(&mut data, 0x200 + 2 * 64 + 32, &72_u64.to_le_bytes());
+        data.copy_within(first..second, second);
+        assert_eq!(validate_kernel_entry(&data), Err(Error::Symbol));
+        for offset in [first, second] {
+            let mut conflicting = data.clone();
+            put(&mut conflicting, offset + 8, &LINK_BASE.to_le_bytes());
+            assert_eq!(validate_kernel_entry(&conflicting), Err(Error::Symbol));
+        }
+    }
+
+    #[test]
+    fn reject_malformed_base_alongside_valid_metadata() {
+        let loads = parse_loads(&fixture()).unwrap();
+        let valid = "ADDRESS: executable physical base = 0x000000000ff44000\n\
+                     ADDRESS: executable virtual base = 0xffffffff80000000";
+        assert!(derive_candidates(&loads, valid).is_ok());
+        for kind in ["physical", "virtual"] {
+            for bad in ["0x1", "0x000000000000000g", "0000000000000000", ""] {
+                let line = format!("ADDRESS: executable {kind} base = {bad}");
+                for log in [format!("{line}\n{valid}"), format!("{valid}\n{line}")] {
+                    assert_eq!(derive_candidates(&loads, &log), Err(Error::SerialMetadata));
+                }
+            }
         }
     }
 
