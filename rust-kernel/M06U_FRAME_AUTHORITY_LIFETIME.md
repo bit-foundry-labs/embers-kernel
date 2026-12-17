@@ -30,6 +30,16 @@ Every `advance()` rejects the wrong phase **before** considering evidence and le
 
 **All `ClaimedEvidence` fields are deliberately caller-forgeable and untrusted.** This is a *requirements model*, not the future runtime API. The real implementation must replace each boolean with proven/enforced invariants tied to the sole allocator, actual translations and memory ownership. It must not wire this toy model into the boot path or let an AI/policy agent supply trusted proof flags.
 
+## Delayed CPU invalidation acknowledgments (#110)
+
+A test-only trace derives the CPU flag for one retired span, one CPU and one request. Only an acknowledgment after issue with the exact span and generation counts. Issuing the same request twice is idempotent. A later duplicate or stale acknowledgment cannot undo a match. Device completion and reference drain are separate monotonic inputs for this one retirement.
+
+Seven event choices give 2,401 length-four histories. Only 12 can pass: all four required events must occur, with issue before the matching acknowledgment. The test also checks each shorter prefix. A longer trace compares two alternative histories from the same retired snapshot. Waiting permits eventual confirmation, while quarantine remains terminal even after a valid acknowledgment. A deliberately weakened CPU flag illustrates why trusting any reply would admit a stale acknowledgment.
+
+These fixtures assume trusted delivery of modeled events and distinct generation tags. They do not implement token issuance, wraparound protection, CPU sets, memory ordering, TLB invalidation, device fencing or frame reuse. The underlying Boolean interface remains unchanged.
+
+[CortenMM (SOSP 2025)](https://web.cs.ucla.edu/~tamir/papers/sosp25.pdf) discusses delayed TLB shootdowns. [MachCSL (2026 preprint)](https://arxiv.org/abs/2609.04043) models hardware translation and TLB behavior on RISC-V. This experiment tests an Embers design assumption. Neither source establishes x86-64 hardware correctness here.
+
 ## The future hardware/security proof obligations
 
 1. **Single frame-authority root:** Precisely connect one trusted boot `USABLE` inventory to the production allocator; rule out independent overlapping issuers (including optional M05 smoke and module-specific bypass routes). Persist unique ownership identity and non-reusable reservations.
