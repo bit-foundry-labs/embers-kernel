@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 from check_active_pte_qmp import (
     FRAME_MASK,
@@ -69,9 +70,14 @@ def descriptor_ranges(serial: str, loads: list[dict[str, int]]) -> dict[str, tup
     return result
 
 
+class PageCounts(NamedTuple):
+    total: int
+    nx: int
+
+
 def inspect_ranges(ranges: dict[str, tuple[int, int]],
                    loads: list[dict[str, int]], candidates: list[tuple[int, int]],
-                   root: int, read_word, physical_bits: int) -> dict[str, int]:
+                   root: int, read_word, physical_bits: int) -> dict[str, PageCounts]:
     """Check every page intersecting every descriptor/IST1 extent."""
     check(set(ranges) == set(SIZES) and len(loads) == len(candidates) == 3,
           "partial descriptor inventory")
@@ -85,13 +91,19 @@ def inspect_ranges(ranges: dict[str, tuple[int, int]],
               and base + length <= rw["vaddr"] + rw["memsz"],
               f"invalid {name} extent")
         points = segment_probe_points({"vaddr": base, "memsz": length})
+        nx_pages = set()
         for va in points:
             physical, chain = walk_4k_only(root, va, read_word, physical_bits)
             check(physical == physical_base + va - rw["vaddr"],
                   f"{name} VA 0x{va:016x} differs from reported ELF backing")
             check(all(bool(entry & 2) for entry in chain),
                   f"{name} has a read-only ancestor or leaf PTE")
-        counts[name] = len({va // PAGE for va in points})
+            # Four-level paging. The guest preflight requires EFER.NXE.
+            check(not all(entry & 4 for entry in chain),
+                  f"{name} has a user-accessible page at 0x{va:016x}")
+            if any(entry & (1 << 63) for entry in chain):
+                nx_pages.add(va // PAGE)
+        counts[name] = PageCounts(len({va // PAGE for va in points}), len(nx_pages))
     return counts
 
 
@@ -146,7 +158,8 @@ def run(cpu: str, iso: Path, elf: Path) -> None:
                 read_word, physical_bits)
             print(f"PASS: {cpu} installed descriptors and IST1 under inherited CR3")
             for name, pages in checked.items():
-                print(f"  {name}: {pages} intersected pages have expected ELF backing and RW PTEs")
+                print(f"  {name}: {pages.total} supervisor RW pages with expected ELF backing, "
+                      f"NX={pages.nx}, executable={pages.total - pages.nx}")
             print("  QMP observation only; not a kernel-owned CR3 or frame authority")
         finally:
             if monitor is not None:
@@ -194,9 +207,14 @@ def self_test() -> None:
     for page in range(10):
         leaf = 0x4000 + ((rw + page * PAGE) >> 12 & 511) * 8
         cells[leaf] = (physical_rw + page * PAGE) | 3
-    assert inspect_ranges(ranges, loads, candidates, root, cells.__getitem__, 40) == {
-        "GDT": 1, "IDT": 2, "TSS": 1, "IST1": 5,
-    }
+    def inspect(entries):
+        return inspect_ranges(ranges, loads, candidates, root, entries.__getitem__, 40)
+
+    baseline = inspect(cells)
+    check(baseline == {
+        "GDT": PageCounts(1, 0), "IDT": PageCounts(2, 0),
+        "TSS": PageCounts(1, 0), "IST1": PageCounts(5, 0),
+    }, "incorrect executable page counts")
 
     def rejected(action, label: str) -> None:
         try:
@@ -240,6 +258,29 @@ def self_test() -> None:
         rejected(lambda: inspect_ranges(
             ordered, loads, candidates, root, missing.__getitem__, 40),
             f"{name} final page absent")
+
+    # Only the final IST1 page has user access at every level.
+    last_leaf = 0x4000 + (((bases["IST1"] + SIZES["IST1"] - 1) >> 12) & 511) * 8
+    path = [root + indices[0] * 8, 0x2000 + indices[1] * 8,
+            0x3000 + indices[2] * 8, last_leaf]
+    user = dict(cells)
+    for address in path:
+        user[address] |= 4
+    try:
+        inspect(user)
+    except ValueError as error:
+        check("IST1 has a user-accessible page" in str(error), "unexpected rejection")
+    else:
+        raise AssertionError("user-accessible IST1 accepted")
+
+    for address in path:
+        restricted = dict(user)
+        restricted[address] &= ~4
+        check(inspect(restricted) == baseline, "one supervisor level must suffice")
+        nx = dict(cells)
+        nx[address] |= 1 << 63
+        expected = 1 if address == last_leaf else 5
+        check(inspect(nx)["IST1"] == PageCounts(5, expected), "wrong effective NX count")
 
     corrupted = dict(cells)
     corrupted[0x4000 + ((rw + 4 * PAGE) >> 12 & 511) * 8] = 0x300003

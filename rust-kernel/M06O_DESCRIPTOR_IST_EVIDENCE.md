@@ -14,7 +14,9 @@ Only this opt-in feature reports the start and length of the four live objects: 
 
 The four reported byte ranges must be disjoint. Adjacent ranges and distinct objects on a shared page are allowed. The self-test checks all six pairs, one-byte overlaps, exact adjacency and a missing final page for each range. These checks cannot detect aliases outside this inventory.
 
-It independently derives the segment's physical candidate using the feature ELF and that guest's Limine-reported executable bases. Once a QEMU guest reaches READY, the host pauses it and compares the live CPU's CR3 with the serial observation. For each descriptor extent, it walks the inherited four-level 4 KiB page tables at the first byte, every crossed page boundary, and the final byte. Every translated address must match the expected physical candidate and each PTE chain must allow writes.
+It independently derives the segment's physical candidate using the feature ELF and that guest's Limine-reported executable bases. Once a QEMU guest reaches READY, the host pauses it and compares the live CPU's CR3 with the serial observation. For each descriptor extent, it walks the inherited four-level 4 KiB page tables at the first byte, every crossed page boundary, and the final byte. Every translated address must match the expected physical candidate and each PTE chain must allow writes. At least one level must clear U/S for every page, including the final partially occupied page. A user-accessible chain fails the check.
+
+With EFER.NXE required by the paging preflight, any NX bit along a translation disables execution. The log counts distinct NX and executable pages per object. Execution permission is reported only. This does not enforce W^X or exclude a second alias with different permissions.
 
 The double-fault IST buffer is only **16-byte aligned**. A 16 KiB interval can therefore intersect **five** pages rather than four. The checker calculates the actual intersection count instead of assuming four aligned pages.
 
