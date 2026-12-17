@@ -482,12 +482,18 @@ mod tests {
             cpu_translations_quiesced: true,
             ..pending
         };
-        assert_eq!(record.advance(confirm, weak).unwrap().phase, Phase::Quiesced);
+        assert_eq!(
+            record.advance(confirm, weak).unwrap().phase,
+            Phase::Quiesced
+        );
 
         let isolated = record.advance(ProposedStep::Quarantine, pending).unwrap();
         for end in 5..=trace.len() {
             let done = replay(request, &trace[..end]);
-            assert_eq!(record.advance(confirm, done).unwrap().phase, Phase::Quiesced);
+            assert_eq!(
+                record.advance(confirm, done).unwrap().phase,
+                Phase::Quiesced
+            );
             assert_eq!(isolated.advance(confirm, done), Err(GateError::WrongPhase));
         }
     }
