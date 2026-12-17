@@ -26,6 +26,7 @@ clean:
 .PHONY: rust-memory-test
 rust-memory-test:
 	mkdir -p build
+	cd rust-kernel && rustc -vV
 	cd rust-kernel && rustc --edition=2021 --test src/memory.rs -o ../build/embers-memory-host-tests
 	./build/embers-memory-host-tests
 	python3 scripts/check_pool_construction.py
@@ -59,7 +60,7 @@ rust-paging-mode-test:
 	./build/embers-paging-mode-tests
 	python3 scripts/check_paging_snapshot.py --self-test
 
-# One-shot BSP initial-pool issuance tests; no hardware ownership proof.
+# Standalone gate model. The production permit test runs in rust-memory-test.
 .PHONY: rust-boot-pool-gate-test
 rust-boot-pool-gate-test:
 	mkdir -p build
