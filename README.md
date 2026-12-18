@@ -22,6 +22,22 @@ Embers is at a particularly consequential stage: we can boot our own Rust kernel
 
 A focused source review, reproducible counterexample or critique of a verification harness is valuable even without a code contribution. Some merged research changes were maintainer/self-reviewed rather than independently reviewed; retrospective review is welcome. Check the current [open PRs](https://github.com/bit-foundry-labs/embers-kernel/pulls) and [review standard](docs/CODE_REVIEW_STANDARD.md) before starting. No physical hardware or repository write access is required.
 
+## Research challenges
+
+Pick a small investigation and bring back evidence. These are entry points into existing research, not separate implementation mandates. Time estimates are suggestions for a first pass.
+
+| Challenge | Starting point and reading | First contribution |
+| --- | --- | --- |
+| Follow the boot sequence (beginner, 1–2 hours) | [#89](https://github.com/bit-foundry-labs/embers-kernel/issues/89), [Rust boot notes](rust-kernel/README.md), [Limine protocol](https://github.com/limine-bootloader/limine-protocol) | Review the existing boot-map effort with its volunteer lead; identify one missing source link or assumption. |
+| Break the capability model (intermediate, 2–4 hours) | [#14](https://github.com/bit-foundry-labs/embers-kernel/issues/14), [#111](https://github.com/bit-foundry-labs/embers-kernel/pull/111), [seL4 capabilities](https://docs.sel4.systems/Tutorials/capabilities.html) | Explain one counterexample or missing model assumption; optionally add a finite negative test. |
+| Challenge the scheduler (intermediate, 2–5 hours) | [#4](https://github.com/bit-foundry-labs/embers-kernel/issues/4), [#119](https://github.com/bit-foundry-labs/embers-kernel/pull/119), [OSTEP scheduling](https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched.pdf) | Propose a fixed workload, predict its dispatch trace, compare observed waiting behavior and explain the limits. |
+| Investigate mapping evidence (advanced, 3–6 hours) | [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110), [#126](https://github.com/bit-foundry-labs/embers-kernel/pull/126), [paging contract](docs/PAGING_TRANSITION_V1.md) | Identify one missing or misleading observation and propose a reproducible host-only negative test. Coordinate against current work. |
+| Translate a paper into an experiment (research, 2–4 hours) | [#4](https://github.com/bit-foundry-labs/embers-kernel/issues/4), [research roadmap](docs/CONTRIBUTOR_ROADMAP.md), [USENIX OSDI proceedings](https://www.usenix.org/conferences/byname/179) | Select a peer-reviewed systems paper relevant to resource policy; explain its mechanism, assumptions, applicability, and one falsifiable experiment. |
+
+**How to participate:** Comment on the linked issue with your chosen question and intended scope before starting. A review can be an issue or PR comment; a reproducible test or research note can become a focused PR against current main. Include the exact source revision, references, expected versus observed behavior (if tested), reproduction steps and limitations. A useful negative result is welcome. Browser-only review is fine; Rust experiments should use the repository's documented test targets.
+
+These challenges do not authorize privileged page-table writes, CR3 replacement, physical reclamation or accelerator integration. Keep research models distinct from runtime guarantees. For longer-term involvement, see [community roles](docs/CONTRIBUTOR_ROLES.md): sustained review and research contributions can lead to core contribution and, by explicit invitation and trust, maintainership.
+
 ## Validation Lab
 
 [![Preview of the Embers Kernel Validation Lab](docs/assets/validation-lab-preview.svg)](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site)
