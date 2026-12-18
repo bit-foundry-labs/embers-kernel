@@ -7,7 +7,12 @@ QEMU observation is not a formal hardware proof or DMA isolation evidence.
 """
 
 import argparse
+import hashlib
 import json
+import secrets
+import shutil
+import struct
+import uuid
 import re
 import socket
 import subprocess
@@ -208,15 +213,17 @@ def inspect_load_segments(loads: list[dict[str, int]],
         start, end = candidate
         check(end - start == segment["memsz"], "candidate span length mismatch")
         permissions = set()
+        frames = {}
         points = segment_probe_points(segment)
         for va in points:
             physical, chain = walk_4k_only(root, va, read_word, physical_bits)
+            frames[va // PAGE] = physical & FRAME_MASK
             expected = start + va - segment["vaddr"]
             check(physical == expected,
                   f"LOAD {index} VA 0x{va:016x} differs from Limine physical candidate")
             permissions.add((all(bool(value & 2) for value in chain),
                              any(bool(value & (1 << 63)) for value in chain)))
-        observed.append({"load": index, "flags": segment["flags"],
+        observed.append({"frames": list(frames.values()), "load": index, "flags": segment["flags"],
                          "pages": len({va // PAGE for va in points}),
                          "checks": len(points), "permissions": permissions})
     return observed
@@ -311,15 +318,91 @@ class Qmp:
         self.sock.close()
 
 
+def pack_extent(index, segment, frames):
+    """Rust load_capture.rs reads an index, count, VA, size and ordered frame bases."""
+    check(1 <= len(frames) <= MAX_PAGES_PER_SEGMENT, "invalid capture page count")
+    return struct.pack(f"<BBQQ{len(frames)}Q", index, len(frames),
+                       segment["vaddr"], segment["memsz"], *frames)
+
+
+CAPTURE = struct.Struct("<32s16sQQ")
+
+
+def verify_capture(checker, expected, rows, status, case):
+    result = subprocess.run([checker], input=expected + b"".join(rows),
+                            capture_output=True, timeout=10, check=False)
+    check(result.returncode == status,
+          f"{case}: LOAD validator returned {result.returncode}, expected {status}: "
+          f"{result.stderr[:256]!r}")
+    if status == 3:
+        check(result.stderr.strip() == b"LOAD mismatch: Backing",
+              f"{case}: unexpected rejection: {result.stderr[:256]!r}")
+
+
+def check_capture_controls(checker, expected, rows, previous):
+    """Change only host copies. Each live LOAD must be checked independently."""
+    check(len(rows) == 3, "expected exactly three LOAD records")
+    verify_capture(checker, expected, rows, 0, "current boot")
+    for i, row in enumerate(rows):
+        for field, offset in (("digest", 0), ("boot", 32), ("sample", 48), ("root", 56)):
+            mixed = list(rows)
+            mixed[i] = bytearray(row)
+            mixed[i][offset] ^= 1
+            verify_capture(checker, expected, mixed, 2, f"LOAD {i} changed {field}")
+
+        # The final u64 is the last physical frame. Preserve alignment and
+        # all identity fields so only the backing comparison can reject it.
+        wrong = list(rows)
+        frame, = struct.unpack_from("<Q", row, len(row) - 8)
+        wrong[i] = row[:-8] + struct.pack("<Q", frame + PAGE)
+        verify_capture(checker, expected, wrong, 3, f"LOAD {i} wrong final frame")
+
+    if previous is not None:
+        verify_capture(checker, expected, previous, 2, "whole previous boot")
+        for i, old in enumerate(previous):
+            mixed = list(rows)
+            mixed[i] = old
+            verify_capture(checker, expected, mixed, 2, f"LOAD {i} previous boot")
+
+
 def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
     check(cpu in ("qemu64", "max"), "unsupported QEMU CPU profile")
-    loads = parse_loads(elf.read_bytes())
+    image = elf.read_bytes()
+    loads = parse_loads(image)
+    digest = hashlib.sha256(image).digest()
+    with tempfile.TemporaryDirectory(prefix="embers-inventory-") as directory:
+        work = Path(directory)
+        # Boot the same private ISO copy we inspect, even if the build path changes.
+        disk = work / "boot.iso"
+        shutil.copyfile(iso, disk)
+        embedded = work / "kernel.elf"
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", disk, "-extract",
+                        "/boot/embers.elf", embedded], check=True, timeout=30)
+        packaged = embedded.read_bytes()
+        check(packaged == image, "ELF differs from the kernel packaged in the ISO")
+        checker = work / "check-loads"
+        subprocess.run(["rustc", "--edition=2021", "research/mapping_inventory.rs",
+                        "-o", checker], cwd=Path(__file__).resolve().parents[1] / "rust-kernel",
+                       check=True, timeout=60)
+        previous = None
+        for _ in range(2):
+            boot = uuid.uuid4()
+            expected, rows = capture_once(cpu, disk, loads, feature_stack, boot, digest,
+                                          hashlib.sha256(packaged).digest())
+            check_capture_controls(checker, expected, rows, previous)
+            previous = rows
+        print(f"PASS: {cpu} inherited LOADs matched twice; whole and three single-LOAD replays rejected")
+        print("  Each boot rejected 12 identity changes and three incorrect final frames")
+        print("  Partial evidence only. No replacement root or transition approval.")
+
+
+def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest):
     with tempfile.TemporaryDirectory(prefix="embers-pte-") as directory:
         location = Path(directory)
         serial = location / "serial.log"
         qmp_path = location / "qmp.sock"
         process = subprocess.Popen([
-            "qemu-system-x86_64", "-cpu", cpu, "-m", "256M",
+            "qemu-system-x86_64", "-uuid", str(boot), "-cpu", cpu, "-m", "256M",
             "-cdrom", str(iso.resolve()), "-display", "none",
             "-serial", f"file:{serial}", "-monitor", "none",
             "-qmp", f"unix:{qmp_path},server=on,wait=off",
@@ -350,6 +433,9 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
             monitor.execute("stop")
             state = monitor.execute("query-status")
             check(state.get("running") is False, "QEMU not paused")
+            live_boot = uuid.UUID(monitor.execute("query-uuid")["UUID"])
+            check(live_boot == boot, "unexpected QEMU boot UUID")
+            sample = secrets.randbelow((1 << 64) - 1) + 1
             registers = monitor.hmp("info registers")
             current = register_cr3(registers)
             live_rsp = register_rsp(registers) if not feature_stack else None
@@ -395,6 +481,18 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
                 print(f"PASS: feature-only stack 4 pages/8 endpoints mapped in {cpu}")
                 print(f"  BSS stack VA=0x{stack_base:016x}; observed PTE bits: {rights}")
             print("  QEMU host observation, NOT verified effective permissions or ownership")
+            # Controller expectations use the build ELF and serial-derived candidates.
+            # The observation uses the ISO digest, QMP UUID, CR3 and walked frames.
+            expected = CAPTURE.pack(digest, boot.bytes, sample, observed & FRAME_MASK)
+            identity = CAPTURE.pack(packaged_digest, live_boot.bytes, sample, root)
+            rows = []
+            for i, (segment, result) in enumerate(zip(loads, results, strict=True)):
+                first = candidates[i][0] & FRAME_MASK
+                last = (candidates[i][1] - 1) & FRAME_MASK
+                expected += pack_extent(i, segment, range(first, last + PAGE, PAGE))
+                rows.append(identity + pack_extent(i, segment, result["frames"]))
+            print(f"  ELF SHA256={digest.hex()} boot={boot} sample={sample:016x} root={root:#x}")
+            return expected, tuple(rows)
         finally:
             if monitor is not None:
                 monitor.close()

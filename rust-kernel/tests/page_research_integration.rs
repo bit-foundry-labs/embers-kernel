@@ -1,6 +1,8 @@
 //! Connects the host-only leaf encoder to the synthetic page-walk model.
 //! The explicit decoding below is test scaffolding, not a hardware decoder.
 
+#[path = "../research/mapping_inventory.rs"]
+mod mapping_inventory;
 #[path = "../research/page_entry.rs"]
 mod page_entry;
 #[path = "../research/page_walk.rs"]
