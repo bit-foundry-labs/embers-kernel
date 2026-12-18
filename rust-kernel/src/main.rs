@@ -249,7 +249,8 @@ pub extern "C" fn kernel_entry(#[cfg(feature = "transition-stack-smoke")] entry_
     serial_write("\n");
     #[cfg(feature = "transition-stack-smoke")]
     {
-        let Some(base) = transition_stack::minimum_stack_base(entry_rsp, context.observed_rsp) else {
+        let Some(base) = transition_stack::minimum_stack_base(entry_rsp, context.observed_rsp)
+        else {
             serial_write("ERROR: invalid bootstrap stack window\n");
             halt_forever();
         };
