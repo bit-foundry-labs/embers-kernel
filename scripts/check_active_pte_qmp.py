@@ -101,6 +101,8 @@ def inspect_entry_window(text, paused_rsp, root, read_word, physical_bits):
               "bootstrap window requires supervisor writable mappings")
         pages.add(physical // PAGE)
     check(read_word(entry - offset) == 0, "invalid Limine return slot")
+    check(field("BOOTSTACK: kind-5 pages outside initial pool = ") == len(pages),
+          "bootstrap map count differs from walked pages")
     return entry, base, len(pages)
 
 
@@ -504,7 +506,8 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest):
                 entry, base, pages = inspect_entry_window(
                     text, register_rsp(registers), root, read_word, physical_bits)
                 print(f"PASS: {cpu} bootstrap minimum window entry={entry:#x} base={base:#x} "
-                      f"pages={pages} supervisor RW, HHDM candidates and return slot matched")
+                      f"pages={pages} supervisor RW, HHDM and return slot matched, "
+                      f"kind-5 pages outside initial pool={pages}")
                 stack_rights = inspect_feature_stack(
                     stack_base, loads, candidates, root, read_word, physical_bits)
                 rights = ", ".join(
@@ -567,7 +570,8 @@ def self_test() -> None:
     direct = 0xffff800000000000
     start = direct + 0x100010
     entry = start + 65536 - 8
-    report = (f"BOOTSTACK: entry RSP = 0x{entry:016x}\n"
+    report = ("BOOTSTACK: kind-5 pages outside initial pool = 0x0000000000000011\n"
+              f"BOOTSTACK: entry RSP = 0x{entry:016x}\n"
               f"BOOTSTACK: minimum base = 0x{start:016x}\n"
               f"ADDRESS: HHDM offset = 0x{direct:016x}\n"
               f"PAGING: observed BSP RSP = 0x{entry - 32:016x}\n")
@@ -579,6 +583,9 @@ def self_test() -> None:
         return inspect_entry_window(log, rsp, root, words.__getitem__, 40)
 
     check(probe() == (entry, start, 17), "wrong bootstrap coverage")
+    rejected(lambda: probe(report.split("\n", 1)[1]), "invalid or duplicated")
+    rejected(lambda: probe(report.replace("0x0000000000000011", "0x0000000000000010")),
+             "map count differs")
     rejected(lambda: probe(report + report), "invalid or duplicated")
     rejected(lambda: probe(rsp=start), "RSP outside")
     rejected(lambda: probe(words={**table, entry - direct: 1}), "invalid Limine return")

@@ -75,6 +75,51 @@ pub struct FrameRun {
 }
 
 impl FrameRun {
+    /// Host/stack-smoke evidence only. Call on a preview of the entire initial
+    /// pool, including frames that may already be reserved by observation time.
+    /// Require one kind-5 descriptor per whole intersecting frame, including
+    /// both partial edges. This does not issue authority or release any frame.
+    #[cfg(any(test, feature = "transition-stack-smoke"))]
+    pub fn bootstrap_pages_outside_pool(&self, regions: &[Region], base: u64) -> Option<u64> {
+        if regions.is_empty() || regions.len() > MAX_BOOT_REGIONS {
+            return None;
+        }
+        let first = base & !(PAGE_BYTES - 1);
+        let end = page_align_up(base.checked_add(65536)?)?;
+        let bytes = self.pages.checked_mul(PAGE_BYTES)?;
+        let pool_end = self.start.checked_add(bytes)?;
+        if first < pool_end && self.start < end {
+            return None;
+        }
+        let pages = (end - first) / PAGE_BYTES;
+        for page in 0..pages {
+            // The checked exclusive end bounds these additions.
+            let frame = first + page * PAGE_BYTES;
+            let limit = frame + PAGE_BYTES;
+            let mut covered = false;
+            for region in regions {
+                let stop = region.base.checked_add(region.length)?;
+                if region.length == 0 {
+                    return None;
+                }
+                if region.base < limit && frame < stop {
+                    if covered
+                        || region.kind != BOOTLOADER_RECLAIMABLE_KIND
+                        || region.base > frame
+                        || stop < limit
+                    {
+                        return None;
+                    }
+                    covered = true;
+                }
+            }
+            if !covered {
+                return None;
+            }
+        }
+        Some(pages)
+    }
+
     /// Get a physical frame number within the reserved run, not a virtual address.
     pub fn address_at(&self, index: u64) -> Option<u64> {
         if index >= self.pages {
@@ -245,6 +290,42 @@ mod tests {
 
     fn region(base: u64, length: u64, kind: u64) -> Region {
         Region { base, length, kind }
+    }
+
+    #[test]
+    fn bootstrap_requires_complete_unique_reclaimable_frames() {
+        let base = 0x400000;
+        let page = PAGE_BYTES;
+        let usable = region(base - 16 * page, 16 * page, 0);
+        let stack = region(base, 17 * page, 5);
+        let mut pool = choose_pool(&[stack, usable], 16).unwrap();
+        let span = pool.preview_contiguous(pool.remaining()).unwrap();
+        let check = |map: &[Region], start| span.bootstrap_pages_outside_pool(map, start);
+        assert_eq!(check(&[usable, stack], base), Some(16));
+        assert_eq!(check(&[stack, usable], base + 16), Some(17));
+        assert_eq!(pool.claim(), Some(usable.base));
+        // Even a fabricated map cannot hide overlap with the already claimed frame.
+        let conflict = region(usable.base - 15 * page, 16 * page, 5);
+        assert_eq!(check(&[conflict], conflict.base), None);
+        assert_eq!(check(&[stack, stack], base), None);
+        assert_eq!(check(&[stack, region(base + 1, 1, 0)], base), None);
+        assert_eq!(check(&[region(base, 16 * page, 5)], base + 16), None);
+        assert_eq!(check(&[region(base + 16, 17 * page, 5)], base + 16), None);
+        assert_eq!(check(&[stack], u64::MAX - 65535), None);
+        assert_eq!(check(&[stack, region(u64::MAX, 1, 5)], base), None);
+        for slot in 0..17 {
+            let mut map = [Region::EMPTY; 17];
+            for (i, item) in map.iter_mut().enumerate() {
+                *item = region(base + i as u64 * page, page, 5);
+            }
+            assert_eq!(check(&map, base + 16), Some(17));
+            for kind in [0, 1, 6, u64::MAX] {
+                map[slot].kind = kind;
+                assert_eq!(check(&map, base + 16), None);
+            }
+            map.swap(slot, 16);
+            assert_eq!(check(&map[..16], base + 16), None);
+        }
     }
 
     #[test]
