@@ -55,7 +55,7 @@ fn exhaustive_three_job_oracle_including_truncated_horizons() {
         for b in 0..9 {
             for c in 0..9 {
                 let jobs = [a, b, c].map(|case| Job {
-                    id: case + 100, // replaced below with distinct stable IDs
+                    id: 0, // overwritten with distinct IDs below
                     arrival: case / 3,
                     work: case % 3 + 1,
                 });
