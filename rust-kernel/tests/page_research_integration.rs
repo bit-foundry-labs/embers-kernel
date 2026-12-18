@@ -481,4 +481,86 @@ mod stack_survival {
         assert!(!covers_stack(&old, start));
         assert!(!covers_stack(&candidate, start));
     }
+
+    // Synthetic bootstrap lifetime only. Assume a complete ordered trace, one
+    // active CPU and one outstanding reference into the stack. Neither the
+    // trace nor its consumer set can be inferred from two RSP samples.
+    #[derive(Clone, Copy)]
+    enum Event {
+        CpuLeftStack,
+        LastBorrowEnded,
+        FrameReassigned(u64),
+    }
+
+    // A successful trace discharges only these two retention obligations.
+    // It never grants permission to reclaim a physical frame.
+    fn retained_through_last_use(start: u64, events: &[Event]) -> bool {
+        let Some(end) = start.checked_add(BYTES) else {
+            return false;
+        };
+        if !(BASE..BASE + PAGE).contains(&start) {
+            return false;
+        }
+        let pages = (end - BASE).div_ceil(PAGE) as usize;
+        let mut active = true;
+        let mut borrowed = true;
+        for &event in events {
+            match event {
+                Event::CpuLeftStack if active => active = false,
+                Event::LastBorrowEnded if borrowed => borrowed = false,
+                Event::FrameReassigned(frame) if frame.is_multiple_of(PAGE) => {
+                    if (active || borrowed) && FRAMES[..pages].contains(&frame) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+        !active && !borrowed
+    }
+
+    #[test]
+    fn matching_stack_mappings_cannot_establish_frame_lifetime() {
+        use Event::{CpuLeftStack, FrameReassigned, LastBorrowEnded};
+
+        let old = stack_root(0x1000);
+        let candidate = stack_root(0x9000);
+        for offset in [0, 16, PAGE - 16] {
+            let start = BASE + offset;
+            // Physical reassignment need not change either page table.
+            assert!(covers_stack(&old, start));
+            assert!(covers_stack(&candidate, start));
+            for (slot, frame) in FRAMES.into_iter().enumerate() {
+                let outside = offset == 0 && slot == 4;
+                let reuse = FrameReassigned(frame);
+                for [first, last] in [
+                    [CpuLeftStack, LastBorrowEnded],
+                    [LastBorrowEnded, CpuLeftStack],
+                ] {
+                    let check = |events: &[Event]| retained_through_last_use(start, events);
+                    assert_eq!(check(&[reuse, first, last]), outside);
+                    assert_eq!(check(&[first, reuse, last]), outside);
+                    assert!(check(&[first, last, reuse]));
+                    // Later reuse cannot erase an earlier violation.
+                    assert_eq!(check(&[first, reuse, last, reuse]), outside);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_repeated_stack_completion_is_inconclusive() {
+        use Event::{CpuLeftStack, LastBorrowEnded};
+
+        for [first, last] in [
+            [CpuLeftStack, LastBorrowEnded],
+            [LastBorrowEnded, CpuLeftStack],
+        ] {
+            let invalid = Event::FrameReassigned(FRAMES[0] + 1);
+            assert!(!retained_through_last_use(BASE, &[invalid, first, last]));
+            assert!(!retained_through_last_use(BASE, &[first]));
+            assert!(!retained_through_last_use(BASE, &[first, first, last]));
+            assert!(retained_through_last_use(BASE, &[first, last]));
+        }
+    }
 }
