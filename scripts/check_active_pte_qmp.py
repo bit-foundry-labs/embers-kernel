@@ -75,6 +75,35 @@ def register_rsp(text: str) -> int:
     return int(hits[0], 16)
 
 
+def inspect_entry_window(text, paused_rsp, root, read_word, physical_bits):
+    """Cross-check the minimum Limine window at pause, under the inherited root."""
+    def field(label):
+        rows = [line for line in text.splitlines() if line.startswith(label)]
+        check(len(rows) == 1 and re.fullmatch(re.escape(label) + r"0x[0-9a-f]{16}", rows[0]),
+              f"invalid or duplicated {label}")
+        return int(rows[0][len(label):], 16)
+
+    entry = field("BOOTSTACK: entry RSP = ")
+    base = field("BOOTSTACK: minimum base = ")
+    offset = field("ADDRESS: HHDM offset = ")
+    top = entry + 8
+    check(top < 1 << 64 and top % 16 == 0 and top - base == 65536
+          and canonical_48(base) and canonical_48(top - 1), "invalid entry window")
+    check(offset >= 0xffff800000000000 and offset % PAGE == 0
+          and offset <= base and top - offset <= PHYSICAL_RAM, "invalid stack HHDM span")
+    for rsp in (serial_bsp_rsp(text), paused_rsp):
+        check(rsp % 8 == 0 and base + 8 <= rsp <= entry, "RSP outside minimum stack")
+    pages = set()
+    for va in segment_probe_points({"vaddr": base, "memsz": top - base}):
+        physical, chain = walk_4k_only(root, va, read_word, physical_bits)
+        check(physical == va - offset, "bootstrap frame differs from HHDM candidate")
+        check(all(pte & 2 for pte in chain) and not all(pte & 4 for pte in chain),
+              "bootstrap window requires supervisor writable mappings")
+        pages.add(physical // PAGE)
+    check(read_word(entry - offset) == 0, "invalid Limine return slot")
+    return entry, base, len(pages)
+
+
 def inspect_bsp_stack_samples(early_rsp: int, live_rsp: int,
                               root: int, read_word,
                               physical_bits: int) -> dict[str, int]:
@@ -427,7 +456,7 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest):
             candidates = derive_candidates(loads, text)
             stack_base = feature_stack_base(text, loads) if feature_stack else None
             if not feature_stack:
-                check(STACK_BASE_LINE.search(text) is None,
+                check(STACK_BASE_LINE.search(text) is None and "BOOTSTACK:" not in text,
                       "default kernel unexpectedly logged feature stack")
             monitor = Qmp(qmp_path)
             monitor.execute("stop")
@@ -472,6 +501,10 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest):
                     print(f"  {label} RSP-8..RSP-1 physical frame=0x{frame:016x}")
                 print("  Point samples ONLY: no stack extent, provenance, or lifetime proof")
             if stack_base is not None:
+                entry, base, pages = inspect_entry_window(
+                    text, register_rsp(registers), root, read_word, physical_bits)
+                print(f"PASS: {cpu} bootstrap minimum window entry={entry:#x} base={base:#x} "
+                      f"pages={pages} supervisor RW, HHDM candidates and return slot matched")
                 stack_rights = inspect_feature_stack(
                     stack_base, loads, candidates, root, read_word, physical_bits)
                 rights = ", ".join(
@@ -529,6 +562,33 @@ def self_test() -> None:
                   f"wrong rejection: expected {expected!r}, got {error!s}")
             return
         raise AssertionError("invalid input was accepted: " + expected)
+
+    # An unaligned 64 KiB window intersects a seventeenth page.
+    direct = 0xffff800000000000
+    start = direct + 0x100010
+    entry = start + 65536 - 8
+    report = (f"BOOTSTACK: entry RSP = 0x{entry:016x}\n"
+              f"BOOTSTACK: minimum base = 0x{start:016x}\n"
+              f"ADDRESS: HHDM offset = 0x{direct:016x}\n"
+              f"PAGING: observed BSP RSP = 0x{entry - 32:016x}\n")
+    table = {0x1800: 0x2003, 0x2000: 0x3003, 0x3000: 0x4003, entry - direct: 0}
+    for i in range(17):
+        table[0x4800 + 8 * i] = (0x100000 + i * PAGE) | 3
+
+    def probe(log=report, rsp=entry, words=table):
+        return inspect_entry_window(log, rsp, root, words.__getitem__, 40)
+
+    check(probe() == (entry, start, 17), "wrong bootstrap coverage")
+    rejected(lambda: probe(report + report), "invalid or duplicated")
+    rejected(lambda: probe(rsp=start), "RSP outside")
+    rejected(lambda: probe(words={**table, entry - direct: 1}), "invalid Limine return")
+    for i in range(17):
+        leaf = 0x4800 + 8 * i
+        rejected(lambda: probe(words={**table, leaf: 0}), "nonpresent page")
+        rejected(lambda: probe(words={**table, leaf: table[leaf] ^ PAGE}), "HHDM candidate")
+        rejected(lambda: probe(words={**table, leaf: table[leaf] & ~2}), "supervisor writable")
+    user = {k: v | 4 for k, v in table.items() if k != entry - direct}
+    rejected(lambda: probe(words=user), "supervisor writable")
 
     # Guard against false positives from unrelated failures or broken fixtures.
     try:
