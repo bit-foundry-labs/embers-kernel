@@ -6,8 +6,10 @@ kernel-owned page-table, memory-lifetime, or DMA isolation evidence.
 """
 
 import argparse
+import hashlib
 from itertools import combinations
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -107,16 +109,45 @@ def inspect_ranges(ranges: dict[str, tuple[int, int]],
     return counts
 
 
+def require_packaged_kernel(image: bytes, packaged: bytes) -> None:
+    check(packaged == image, "descriptor ISO kernel differs from build ELF")
+
+
 def run(cpu: str, iso: Path, elf: Path) -> None:
     check(cpu in ("max", "qemu64"), "unexpected QEMU CPU profile")
-    loads = parse_loads(elf.read_bytes())
+    image = elf.read_bytes()
+    loads = parse_loads(image)
     with tempfile.TemporaryDirectory(prefix="embers-descriptors-") as temp:
         root_path = Path(temp)
+        # Inspect and boot the same private copy, even if the build paths change.
+        disk = root_path / "boot.iso"
+        shutil.copyfile(iso, disk)
+        embedded = root_path / "kernel.elf"
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", disk, "-extract",
+                        "/boot/embers.elf", embedded], check=True, timeout=30)
+        packaged = embedded.read_bytes()
+        require_packaged_kernel(image, packaged)
+
+        # Negative control on host bytes only. Never boot a modified image.
+        rx = loads[0]
+        check(rx["filesz"] > 0, "empty executable payload")
+        altered = bytearray(packaged)
+        altered[rx["offset"]] ^= 1
+        check(parse_loads(altered) == loads, "control changed ELF layout")
+        try:
+            require_packaged_kernel(image, bytes(altered))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted changed descriptor kernel with identical layout")
+        print(f"Descriptor ELF SHA256={hashlib.sha256(image).hexdigest()}")
+        print("PASS: descriptor ISO kernel matched; same-layout payload change rejected")
+
         serial_path = root_path / "serial.log"
         qmp_path = root_path / "qmp.sock"
         process = subprocess.Popen([
             "qemu-system-x86_64", "-cpu", cpu, "-m", "256M",
-            "-cdrom", str(iso.resolve()), "-display", "none",
+            "-cdrom", str(disk.resolve()), "-display", "none",
             "-serial", f"file:{serial_path}", "-monitor", "none",
             "-qmp", f"unix:{qmp_path},server=on,wait=off",
             "-no-reboot", "-no-shutdown",
