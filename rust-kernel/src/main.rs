@@ -248,7 +248,7 @@ pub extern "C" fn kernel_entry(#[cfg(feature = "transition-stack-smoke")] entry_
     serial_write_hex(context.root_frame_candidate());
     serial_write("\n");
     #[cfg(feature = "transition-stack-smoke")]
-    {
+    let stack_base = {
         let Some(base) = transition_stack::minimum_stack_base(entry_rsp, context.observed_rsp)
         else {
             serial_write("ERROR: invalid bootstrap stack window\n");
@@ -260,7 +260,8 @@ pub extern "C" fn kernel_entry(#[cfg(feature = "transition-stack-smoke")] entry_
         serial_write("BOOTSTACK: minimum base = ");
         serial_write_hex(base);
         serial_write("\n");
-    }
+        base
+    };
     serial_write("PAGING: observed BSP RSP = ");
     serial_write_hex(context.observed_rsp);
     serial_write("\n");
@@ -271,6 +272,9 @@ pub extern "C" fn kernel_entry(#[cfg(feature = "transition-stack-smoke")] entry_
     serial_write_hex(protection.linear_address_bits as u64);
     serial_write("\n");
     serial_write("PAGING: CPU protection controls active (CR0.WP, EFER.NXE, EFER.LMA)\n");
+    #[cfg(feature = "transition-stack-smoke")]
+    let (frames, boot_map) = check_boot_memory(stack_base);
+    #[cfg(not(feature = "transition-stack-smoke"))]
     let (frames, boot_map) = check_boot_memory();
     let state = kernel_state::KernelState::new(frames, boot_map);
     run_kernel(state)
@@ -398,7 +402,9 @@ fn run_kernel(state: kernel_state::KernelState<16>) -> ! {
     halt_forever()
 }
 
-fn check_boot_memory() -> (
+fn check_boot_memory(
+    #[cfg(feature = "transition-stack-smoke")] stack_base: u64,
+) -> (
     frame_registry::TransactionalFrameAllocator<16>,
     memory::BootMapSnapshot,
 ) {
@@ -445,6 +451,12 @@ fn check_boot_memory() -> (
         serial_write("ERROR: second boot frame pool issuance was not rejected\n");
         halt_forever();
     }
+    // Keep the original extent before the monotonic cursor advances.
+    #[cfg(feature = "transition-stack-smoke")]
+    let Ok(original_pool) = pool.preview_contiguous(pool.remaining()) else {
+        serial_write("ERROR: cannot inspect initial boot pool\n");
+        halt_forever();
+    };
     // The initialized allocator is returned to the boot owner below.
     #[allow(unused_mut)] // Mutable only when the optional ownership smoke test is enabled.
     let mut allocator =
@@ -494,6 +506,19 @@ fn check_boot_memory() -> (
             halt_forever()
         }
     };
+    #[cfg(feature = "transition-stack-smoke")]
+    {
+        let count = stack_base
+            .checked_sub(provenance.hhdm_offset)
+            .and_then(|base| original_pool.bootstrap_pages_outside_pool(map.regions(), base));
+        let Some(pages) = count else {
+            serial_write("ERROR: bootstrap stack map or pool conflict\n");
+            halt_forever();
+        };
+        serial_write("BOOTSTACK: kind-5 pages outside initial pool = ");
+        serial_write_hex(pages);
+        serial_write("\n");
+    }
     if provenance.hhdm_candidate(first).is_err() || provenance.hhdm_candidate(second).is_err() {
         serial_write("ERROR: frame HHDM address calculation failed\n");
         halt_forever()
