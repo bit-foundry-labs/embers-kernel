@@ -171,8 +171,18 @@ fn limine_revision_supported() -> bool {
     revision == 0
 }
 
-#[no_mangle]
-pub extern "C" fn kernel_entry() -> ! {
+// SAFETY: Limine enters with a valid SysV x86-64 stack and a dummy return
+// slot. Pass the untouched RSP in the first integer argument register. A
+// tail jump preserves the slot and alignment. Neither entry path returns.
+#[cfg(feature = "transition-stack-smoke")]
+#[unsafe(naked)]
+#[export_name = "kernel_entry"]
+pub extern "C" fn capture_stack_entry() -> ! {
+    core::arch::naked_asm!("mov rdi, rsp", "jmp {}", sym kernel_entry);
+}
+
+#[cfg_attr(not(feature = "transition-stack-smoke"), no_mangle)]
+pub extern "C" fn kernel_entry(#[cfg(feature = "transition-stack-smoke")] entry_rsp: u64) -> ! {
     serial_init();
     serial_write("EMBERS: Rust no_std / x86_64 / boot M02\n");
 
@@ -237,6 +247,19 @@ pub extern "C" fn kernel_entry() -> ! {
     serial_write("PAGING: root frame candidate = ");
     serial_write_hex(context.root_frame_candidate());
     serial_write("\n");
+    #[cfg(feature = "transition-stack-smoke")]
+    {
+        let Some(base) = transition_stack::minimum_stack_base(entry_rsp, context.observed_rsp) else {
+            serial_write("ERROR: invalid bootstrap stack window\n");
+            halt_forever();
+        };
+        serial_write("BOOTSTACK: entry RSP = ");
+        serial_write_hex(entry_rsp);
+        serial_write("\n");
+        serial_write("BOOTSTACK: minimum base = ");
+        serial_write_hex(base);
+        serial_write("\n");
+    }
     serial_write("PAGING: observed BSP RSP = ");
     serial_write_hex(context.observed_rsp);
     serial_write("\n");

@@ -25,6 +25,26 @@ const fn is_canonical_48(address: u64) -> bool {
     }
 }
 
+/// Lower edge of the minimum Limine x86-64 stack window. The entry RSP
+/// points at an eight-byte dummy return slot. No pointer is dereferenced.
+/// A larger allocation could extend lower. This probe requires the sampled
+/// RSP and its preceding word to remain inside the minimum window.
+pub fn minimum_stack_base(entry_rsp: u64, sampled_rsp: u64) -> Option<u64> {
+    let top = entry_rsp.checked_add(8)?;
+    let base = top.checked_sub(64 * 1024)?;
+    if !top.is_multiple_of(16)
+        || base == 0
+        || !is_canonical_48(base)
+        || !is_canonical_48(top - 1)
+        || !sampled_rsp.is_multiple_of(8)
+        || sampled_rsp > entry_rsp
+        || sampled_rsp.checked_sub(8)? < base
+    {
+        return None;
+    }
+    Some(base)
+}
+
 /// Numeric range validation only, NOT mapping or ownership evidence.
 pub fn validate_storage_range(base: u64, bytes: usize) -> Result<(), StackProbeError> {
     if base == 0 {
@@ -93,6 +113,20 @@ pub unsafe fn probe_inherited_mappings() -> Result<u64, StackProbeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bootstrap_window_includes_return_slot_and_bounds_the_sample() {
+        let base = 0xffff_8000_0010_0010;
+        let entry = base + 65536 - 8;
+        assert_eq!(minimum_stack_base(entry, entry), Some(base));
+        assert_eq!(minimum_stack_base(entry, base + 8), Some(base));
+        for bad in [base, base - 8, entry + 8, entry - 1] {
+            assert_eq!(minimum_stack_base(entry, bad), None);
+        }
+        for bad in [0x1008, entry - 8, 0x0000_8000_0000_0008, u64::MAX] {
+            assert_eq!(minimum_stack_base(bad, bad), None);
+        }
+    }
 
     #[test]
     fn accepts_aligned_canonical_ranges_in_either_half() {
