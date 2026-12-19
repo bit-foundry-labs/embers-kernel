@@ -37,11 +37,13 @@ Pick one question and share a result someone else can reproduce. The time estima
 
 ## Validation Lab
 
+[Follow the project roadmap](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#project) from Rust boot to isolated services and AI workload experiments. Each target includes a test that would justify moving forward. Dates are provisional. The [reading list](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#library) pairs primary sources with hands-on research questions.
+
 [![Interactive map of the 16 bootstrap stack pages checked in QEMU at e6ad1980](docs/assets/validation-lab-preview.svg)](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#overview)
 
 [Explore the stack map](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#overview) to compare virtual and physical addresses for each 4 KiB page. [Inspect the five validation runs](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#runs) to see which checks passed on [`e6ad1980`](https://github.com/bit-foundry-labs/embers-kernel/commit/e6ad1980d6cab651bfea005fb621aa02e024a012) and what they leave open.
 
-- **Review a change.** Pick a question in the [review queue](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#reviews), open the linked source and draft your findings in the [notebook](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#notebook). Notes stay in your browser and can be exported as JSON.
+- **Review a change.** Pick a question in the [review queue](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#reviews), inspect the source and share your evidence in the linked GitHub issue. Use [private reporting](SECURITY.md) for suspected vulnerabilities.
 - **Check progress.** The [research map](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#research) separates QEMU observations, host models and open questions. [GitHub activity](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#github) shows recent repository updates separately from the tested snapshot.
 
 ## The engineering idea
