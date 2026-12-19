@@ -4,8 +4,6 @@
 
 We're investigating what the kernel should control when applications and AI agents compete for CPU time, memory, and eventually accelerator resources. The aim is a small, predictable enforcement layer: capability-based authority, explicit resource budgets, isolation, and measurable performance.
 
-**This is a research effort, not a working general-purpose operating system or a benchmark-proven AI-optimized kernel.**
-
 [Start learning](docs/learning/README.md) · [Validation Lab](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site) · [Contribute](CONTRIBUTING.md) · [Research roadmap](docs/CONTRIBUTOR_ROADMAP.md) · [Open issues](https://github.com/bit-foundry-labs/embers-kernel/issues) · [Contributor launch milestone](https://github.com/bit-foundry-labs/embers-kernel/issues/24)
 
 ## Independent reviewers wanted
@@ -39,9 +37,14 @@ Pick one question and share a result someone else can reproduce. The time estima
 
 ## Validation Lab
 
-[![Preview of the Embers Kernel Validation Lab](docs/assets/validation-lab-preview.svg)](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site)
+[Follow the project roadmap](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#project) from Rust boot to isolated services and AI workload experiments. Each target includes a test that would justify moving forward. Dates are provisional. The [reading list](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#library) pairs primary sources with hands-on research questions.
 
-[Open the Embers Kernel Validation Lab](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site) to connect research questions, architectural decisions, protocol assumptions, tasks, code, CI evidence, QEMU results, risks, and the next smallest safe implementation step. The preview is a navigation aid, not a claim that pending hardware or protocol decisions are settled.
+[![Interactive map of the 16 bootstrap stack pages checked in QEMU at e6ad1980](docs/assets/validation-lab-preview.svg)](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#overview)
+
+[Explore the stack map](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#overview) to compare virtual and physical addresses for each 4 KiB page. [Inspect the five validation runs](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#runs) to see which checks passed on [`e6ad1980`](https://github.com/bit-foundry-labs/embers-kernel/commit/e6ad1980d6cab651bfea005fb621aa02e024a012) and what they leave open.
+
+- **Review a change.** Pick a question in the [review queue](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#reviews), inspect the source and share your evidence in the linked GitHub issue. Use [private reporting](SECURITY.md) for suspected vulnerabilities.
+- **Check progress.** The [research map](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#research) separates QEMU observations, host models and open questions. [GitHub activity](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#github) shows recent repository updates separately from the tested snapshot.
 
 ## The engineering idea
 
