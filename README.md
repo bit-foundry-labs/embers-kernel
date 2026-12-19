@@ -10,33 +10,32 @@ We're investigating what the kernel should control when applications and AI agen
 
 ## Independent reviewers wanted
 
-Embers is at a particularly consequential stage: we can boot our own Rust kernel, but we are still establishing the evidence needed to take ownership of its page tables safely. We are looking for systems engineers, security researchers and curious contributors who enjoy finding the counterexample that a passing test missed.
+**When can Embers safely stop using the stack Limine gave it?** In [four QEMU boots](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/50413980744), our opt-in test found all 16 pages of the minimum 64 KiB stack window outside the initial allocator pool. We still need to identify the last code that can use those pages. If a function still holds a reference into the old stack, reusing that memory could overwrite data it needs.
 
-| Review area | Concrete starting point | Question to investigate |
+**[Review the stack handoff question in #110](https://github.com/bit-foundry-labs/embers-kernel/issues/110)** · [Try a first contribution](#learn-by-contributing) · [Browse open PRs](https://github.com/bit-foundry-labs/embers-kernel/pulls)
+
+These changes have merged. We still need independent review, especially of the entry assembly and the assumptions behind the tests. You can review the source in a browser without repository write access.
+
+| If you know… | Start here | What would help |
 | --- | --- | --- |
-| x86-64 paging and exception safety | [#80](https://github.com/bit-foundry-labs/embers-kernel/pull/80), [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) | Are the live descriptor and IST stack mappings sufficiently observed and protected? |
-| Rust memory ownership and concurrency | [#105](https://github.com/bit-foundry-labs/embers-kernel/pull/105), [#123](https://github.com/bit-foundry-labs/embers-kernel/pull/123), [#124](https://github.com/bit-foundry-labs/embers-kernel/pull/124) | Can allocation, rejection or concurrent admission violate an ownership invariant? |
-| Formal methods and capability security | [#111](https://github.com/bit-foundry-labs/embers-kernel/pull/111), [#113](https://github.com/bit-foundry-labs/embers-kernel/pull/113) | Which assumptions separate the finite models from a real revocation protocol? |
-| Evidence integrity and test design | [#126](https://github.com/bit-foundry-labs/embers-kernel/pull/126) | Can incomplete, stale or mutually consistent but incorrect observations pass the checks? |
-| Scheduling research | [#119](https://github.com/bit-foundry-labs/embers-kernel/pull/119) | What adversarial workloads expose the limits of the deterministic baselines? |
+| Rust and memory ownership | [Stack lifetime model (#132)](https://github.com/bit-foundry-labs/embers-kernel/pull/132) and [kernel state](rust-kernel/src/kernel_state.rs) | Trace one value that survives boot initialization. Does it own its data or retain a reference to the old stack? Link the source that supports your answer. |
+| x86-64 calling conventions | [Entry capture (#133)](https://github.com/bit-foundry-labs/embers-kernel/pull/133) and [entry code](rust-kernel/src/main.rs) | Check the register handoff, stack alignment and eight-byte return slot against the [Limine protocol](https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md). |
+| Allocators and testing | [Frame checks (#134)](https://github.com/bit-foundry-labs/embers-kernel/pull/134) and [memory tests](rust-kernel/src/memory.rs) | Check whether a partial edge page, a gap or an overlapping descriptor could pass. Identify the test that catches it or propose a missing case. |
+| Exception handling | [Descriptor setup (#80)](https://github.com/bit-foundry-labs/embers-kernel/pull/80) and [unsafe boundaries](rust-kernel/UNSAFE_BOUNDARIES.md) | Review the implicit memory accesses during segment loads and explain what the observed task register selector leaves unknown. |
 
-A focused source review, reproducible counterexample or critique of a verification harness is valuable even without a code contribution. Some merged research changes were maintainer/self-reviewed rather than independently reviewed; retrospective review is welcome. Check the current [open PRs](https://github.com/bit-foundry-labs/embers-kernel/pulls) and [review standard](docs/CODE_REVIEW_STANDARD.md) before starting. No physical hardware or repository write access is required.
+For a focused review, [share your evidence](#help-build-it) on #110. Under the [paging contract](docs/PAGING_TRANSITION_V1.md), we keep page-table writes, CR3 replacement, stack switching and frame reclamation blocked.
 
 ## Research challenges
 
-Pick a small investigation and bring back evidence. These are entry points into existing research, not separate implementation mandates. Time estimates are suggestions for a first pass.
+Pick one question and share a result someone else can reproduce. The time estimates cover a first pass.
 
 | Challenge | Starting point and reading | First contribution |
 | --- | --- | --- |
-| Follow the boot sequence (beginner, 1–2 hours) | [#89](https://github.com/bit-foundry-labs/embers-kernel/issues/89), [Rust boot notes](rust-kernel/README.md), [Limine protocol](https://github.com/limine-bootloader/limine-protocol) | Review the existing boot-map effort with its volunteer lead; identify one missing source link or assumption. |
-| Break the capability model (intermediate, 2–4 hours) | [#14](https://github.com/bit-foundry-labs/embers-kernel/issues/14), [#111](https://github.com/bit-foundry-labs/embers-kernel/pull/111), [seL4 capabilities](https://docs.sel4.systems/Tutorials/capabilities.html) | Explain one counterexample or missing model assumption; optionally add a finite negative test. |
-| Challenge the scheduler (intermediate, 2–5 hours) | [#4](https://github.com/bit-foundry-labs/embers-kernel/issues/4), [#119](https://github.com/bit-foundry-labs/embers-kernel/pull/119), [OSTEP scheduling](https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched.pdf) | Propose a fixed workload, predict its dispatch trace, compare observed waiting behavior and explain the limits. |
-| Investigate mapping evidence (advanced, 3–6 hours) | [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110), [#126](https://github.com/bit-foundry-labs/embers-kernel/pull/126), [paging contract](docs/PAGING_TRANSITION_V1.md) | Identify one missing or misleading observation and propose a reproducible host-only negative test. Coordinate against current work. |
-| Translate a paper into an experiment (research, 2–4 hours) | [#4](https://github.com/bit-foundry-labs/embers-kernel/issues/4), [research roadmap](docs/CONTRIBUTOR_ROADMAP.md), [USENIX OSDI proceedings](https://www.usenix.org/conferences/byname/179) | Select a peer-reviewed systems paper relevant to resource policy; explain its mechanism, assumptions, applicability, and one falsifiable experiment. |
-
-**How to participate:** Comment on the linked issue with your chosen question and intended scope before starting. A review can be an issue or PR comment; a reproducible test or research note can become a focused PR against current main. Include the exact source revision, references, expected versus observed behavior (if tested), reproduction steps and limitations. A useful negative result is welcome. Browser-only review is fine; Rust experiments should use the repository's documented test targets.
-
-These challenges do not authorize privileged page-table writes, CR3 replacement, physical reclamation or accelerator integration. Keep research models distinct from runtime guarantees. For longer-term involvement, see [community roles](docs/CONTRIBUTOR_ROLES.md): sustained review and research contributions can lead to core contribution and, by explicit invitation and trust, maintainership.
+| Follow the boot sequence (beginner, 1–2 hours) | [#89](https://github.com/bit-foundry-labs/embers-kernel/issues/89) and [Rust boot notes](rust-kernel/README.md) | Check one step in the [boot trace](#learn-by-contributing) and flag a missing link or assumption. |
+| Test capability revocation (intermediate, 2–4 hours) | [#14](https://github.com/bit-foundry-labs/embers-kernel/issues/14), [model (#111)](https://github.com/bit-foundry-labs/embers-kernel/pull/111) and [seL4 capabilities](https://docs.sel4.systems/Tutorials/capabilities.html) | Describe what should happen to an operation admitted just before revocation. Identify the assumption that determines your answer. |
+| Challenge the scheduler (intermediate, 2–5 hours) | [#4](https://github.com/bit-foundry-labs/embers-kernel/issues/4), [baselines (#119)](https://github.com/bit-foundry-labs/embers-kernel/pull/119) and [OSTEP scheduling](https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched.pdf) | Choose arrival times and CPU bursts for three tasks. Predict their dispatch order and compare waiting times under both policies. |
+| Check mapping evidence (advanced, 3–6 hours) | [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) and [inventory checks (#126)](https://github.com/bit-foundry-labs/embers-kernel/pull/126) | Find where the checker rejects observations from different boots. Propose a host test for a mismatch the current fixtures miss. |
+| Turn a paper into an experiment (research, 2–4 hours) | [#4](https://github.com/bit-foundry-labs/embers-kernel/issues/4), [research roadmap](docs/CONTRIBUTOR_ROADMAP.md) and [USENIX OSDI proceedings](https://www.usenix.org/conferences/byname/179) | Pick a resource policy, name a deterministic baseline and describe a measurement that would contradict the paper’s prediction in Embers. |
 
 ## Validation Lab
 
@@ -74,12 +73,13 @@ A passing QEMU or host-test check proves only the tested milestone. It does **no
 
 **Current engineering boundary:** [M06 page-table transition contract](docs/PAGING_TRANSITION_V1.md) specifies the required memory mappings, frame reservations, failure behavior, and QEMU evidence before Embers can safely replace Limine's page-table root. It is a review proposal, not a completed milestone.
 
-### Recent research and validation progress (December 17, 2026)
+### Recent research and validation progress (December 18, 2026)
 
-The following changes have merged. Their evidence classes are deliberately separated from implemented kernel functionality.
+These results come from host models and QEMU experiments. Each row describes what was tested and what remains open.
 
 | Area | Accomplishment | Evidence boundary |
 | --- | --- | --- |
+| Bootstrap stack | [Entry capture (#133)](https://github.com/bit-foundry-labs/embers-kernel/pull/133) and [pool exclusion (#134)](https://github.com/bit-foundry-labs/embers-kernel/pull/134) matched the 16 observed frames to bootloader-reclaimable memory outside the original pool on both QEMU profiles | Opt-in snapshots under inherited mappings. The [lifetime model (#132)](https://github.com/bit-foundry-labs/embers-kernel/pull/132) assumes a complete list of consumers. |
 | Live paging observations | GDT, IDT, TSS and IST1 mapping observations in paused QEMU ([#80](https://github.com/bit-foundry-labs/embers-kernel/pull/80)) | Inherited mappings only; not a page-table transition or independent security review |
 | Physical-frame accounting | Bounded Kani checks of allocation invariants and shared registry/ledger accounting ([#105](https://github.com/bit-foundry-labs/embers-kernel/pull/105), [#123](https://github.com/bit-foundry-labs/embers-kernel/pull/123)) | Host verification under finite harness assumptions |
 | Boot admission | Concurrent host test of the production one-shot boot permit ([#124](https://github.com/bit-foundry-labs/embers-kernel/pull/124)) | Sampled schedules, not a weak-memory proof |
@@ -89,7 +89,7 @@ The following changes have merged. Their evidence classes are deliberately separ
 | Rust validation tooling | Dependency-free ELF program-header parser pilot ([#118](https://github.com/bit-foundry-labs/embers-kernel/pull/118)) | Host tooling; existing validators remain |
 | Deterministic scheduling | Round-robin and FCFS baselines, bounded recommendation streaks and finite waiting observations ([#119](https://github.com/bit-foundry-labs/embers-kernel/pull/119)) | Synthetic host workloads, not a runtime scheduler or general fairness proof |
 
-**Current frontier:** M06 pre-write integration. [PR #126](https://github.com/bit-foundry-labs/embers-kernel/pull/126) is open at this snapshot and investigates mixed-boot and incomplete mapping inventories using synthetic captures. Physical writes and CR3 replacement remain blocked; coherent capture provenance, actual frame authority and mapping lifetimes require further evidence. Follow [issue #110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) for the live integration status.
+**M06 remains blocked on mapping lifetime and ownership.** The merged [inventory checks (#126)](https://github.com/bit-foundry-labs/embers-kernel/pull/126) reject mixed-boot records, and the [descriptor checker (#131)](https://github.com/bit-foundry-labs/embers-kernel/pull/131) compares the packaged kernel with the build. The complete two-root inventory is still synthetic. See [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) for the remaining requirements.
 
 ## Boot Embers in headless QEMU
 
@@ -126,31 +126,27 @@ For the host-only policy experiment now on `main`, run `cargo test` in `experime
 
 ## Learn by contributing
 
-New to kernels or Rust systems programming? Start with the [Embers Kernel Learning Lab](docs/learning/README.md): three short, evidence-based exercises on the boot path, memory ownership, and reviewing `unsafe` Rust. Browser-only source review is welcome; no privileged code changes or physical hardware are needed. See the [contributor test selection guide](CONTRIBUTING.md#run-the-right-checks-before-opening-a-pr) if you choose to run tests.
+**First task · Trace one boot step in your browser.** Open [main.rs](rust-kernel/src/main.rs), find `kernel_entry`, then follow `check_boot_memory` into [boot_memory.rs](rust-kernel/src/boot_memory.rs). Where does Embers copy a Limine memory-map entry into a Rust value? Link the line and explain which values Embers can read later without following the bootloader’s pointer again.
+
+Share your answer on [#89](https://github.com/bit-foundry-labs/embers-kernel/issues/89). `archweave` volunteered to lead the boot map, so coordinate there before starting a separate document. The [Learning Lab](docs/learning/README.md) has more exercises on memory ownership and unsafe Rust.
+
+Prefer to run the code? Follow the [QEMU instructions](#boot-embers-in-headless-qemu) and compare your serial output with the [completed Ubuntu reproduction](rust-kernel/README.md#ubuntu-2604-reproduction-record-issue-8). Use an emulator only.
 
 ## Help build it
 
-We're looking for contributors interested in **Rust systems programming, kernel bring-up, x86-64/QEMU, capability security, IPC, concurrency, scheduling, model checking, and reproducible benchmarks**.
+A short review on the relevant issue or PR is enough to get started. For substantial work, check the [open PRs](https://github.com/bit-foundry-labs/embers-kernel/pulls) and comment on the issue first so others know what you’re investigating.
 
-Start with a narrow, verifiable contribution, whether you are learning the codebase or reviewing advanced work:
+- **What did you check?** Link the commit and the specific lines, test or paper you used.
+- **What did you find?** State your expectation and what you observed. For a test, include the command, configuration and a short output excerpt.
+- **What remains uncertain?** Name one untested assumption or a case that could change your conclusion.
 
-- **Documentation learning and review:** [Trace the Rust boot path (#89)](https://github.com/bit-foundry-labs/embers-kernel/issues/89). Contributor `archweave` has volunteered to lead the requested map; offer a source-linked review or coordinate on the issue instead of opening a duplicate PR.
-- **Completed reproducibility example:** [Ubuntu/QEMU reproduction (#8)](https://github.com/bit-foundry-labs/embers-kernel/issues/8) was completed by merged [PR #87](https://github.com/bit-foundry-labs/embers-kernel/pull/87). The [Ubuntu 26.04 evidence](rust-kernel/README.md#ubuntu-2604-reproduction-record-issue-8) is available to study or independently reproduce, but #8 is no longer an open contribution task.
-- **Independent review:** The [M06 pre-write integration queue (#110)](https://github.com/bit-foundry-labs/embers-kernel/issues/110) tracks remaining security-review questions and historical integration evidence. Browse [open pull requests](https://github.com/bit-foundry-labs/embers-kernel/pulls?q=is%3Apr+is%3Aopen), confirm the current head and review status, and coordinate on the PR before reviewing. Merged boot-map changes do not establish physical-frame authority, mapping lifetime, or readiness for privileged page-table writes.
-
-For deeper research, see the [capability threat-model task](https://github.com/bit-foundry-labs/embers-kernel/issues/12) and the [contributor-launch milestone](https://github.com/bit-foundry-labs/embers-kernel/issues/24).
-
-Read [the contribution guide](CONTRIBUTING.md), [research roadmap](docs/CONTRIBUTOR_ROADMAP.md), [review standard](docs/CODE_REVIEW_STANDARD.md), and [Code of Conduct](CODE_OF_CONDUCT.md). Comment on an issue before undertaking substantial work.
+For a patch, follow the [contribution guide](CONTRIBUTING.md) and [test selection guide](CONTRIBUTING.md#run-the-right-checks-before-opening-a-pr). See the [review standard](docs/CODE_REVIEW_STANDARD.md) and [Code of Conduct](CODE_OF_CONDUCT.md). For a suspected vulnerability, follow the [security policy](SECURITY.md) before sharing details publicly.
 
 ## Reviewers and future maintainers
 
-Want to help strengthen Embers without writing kernel code? **Independent technical reviews are contributions**, especially reviews of paging, unsafe Rust, capability protocols, and reproducible QEMU tests. Public review comments do not require repository write access.
+Start with a [review question](#independent-reviewers-wanted) or the [capability threat model (#12)](https://github.com/bit-foundry-labs/embers-kernel/issues/12). You can ask for a first review assignment or link examples of your work in the [role-interest form](https://github.com/bit-foundry-labs/embers-kernel/issues/new?template=role_interest.md) when expressing interest in community review.
 
-**Start with a concrete review:** Find an active question in the [M06 integration queue](https://github.com/bit-foundry-labs/embers-kernel/issues/110) or browse [open pull requests](https://github.com/bit-foundry-labs/embers-kernel/pulls?q=is%3Apr+is%3Aopen). Check the latest commit, identify an invariant or negative test to inspect, and comment with the exact evidence and remaining limitations. Coordinate before beginning an extensive review, particularly on draft PRs.
-
-**Grow through demonstrated work:** Anyone can contribute; reviewers who demonstrate careful judgment across changes may request **community-reviewer recognition** using the [public role-interest template](https://github.com/bit-foundry-labs/embers-kernel/issues/new?template=role_interest.md), linking their work. Recognition requires the volunteer's consent and a recorded maintainer decision, and grants no automatic GitHub privileges. A future maintainer appointment separately requires sustained trust, explicit invitation, defined responsibilities, and a deliberate least-privilege access decision.
-
-Read the [community roles and selection process](docs/CONTRIBUTOR_ROLES.md) and the [review standard](docs/CODE_REVIEW_STANDARD.md). No open role promises repository access, employment, or compensation.
+Recognition requires your consent and a recorded maintainer decision. It grants no automatic GitHub permissions. Maintainers are invited separately based on sustained work and trust, with defined responsibilities and limited access. See [community roles](docs/CONTRIBUTOR_ROLES.md) for the selection process.
 
 ## License and stewardship
 
