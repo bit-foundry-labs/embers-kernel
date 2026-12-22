@@ -177,6 +177,7 @@ def run(cpu: str, iso: Path, elf: Path) -> None:
             live_cr3 = register_cr3(monitor.hmp("info registers"))
             check(live_cr3 == observed_cr3,
                   "live CR3 differs from feature guest serial evidence")
+            check_selectors(monitor.hmp("info registers"))
             entries = {}
 
             def read_word(address: int) -> int:
@@ -201,6 +202,14 @@ def run(cpu: str, iso: Path, elf: Path) -> None:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
+
+
+def check_selectors(registers: str) -> None:
+    """Every segment register must hold null or a selector inside the 40-byte GDT."""
+    found = re.findall(r"^([C-GS]S) *=([0-9a-f]{4}) ", registers, re.M)
+    check(sorted(found) == [("CS", "0008"), ("DS", "0010"), ("ES", "0010"),
+                            ("FS", "0000"), ("GS", "0000"), ("SS", "0010")],
+          f"unexpected segment selectors: {found}")
 
 
 def self_test() -> None:
@@ -325,6 +334,16 @@ def self_test() -> None:
     readonly[0x4000 + ((rw + 4 * PAGE) >> 12 & 511) * 8] &= ~2
     rejected(lambda: inspect_ranges(
         ranges, loads, candidates, root, readonly.__getitem__, 40), "read-only page")
+
+    selectors = "".join(f"{name} ={value} 0000000000000000 00000000 00000000\r\n"
+                        for name, value in (("ES", "0010"), ("CS", "0008"), ("SS", "0010"),
+                                            ("DS", "0010"), ("FS", "0000"), ("GS", "0000")))
+    check_selectors(selectors)
+    # 0x30 is the selector that Limine leaves in FS and GS.
+    for name in ("FS", "GS"):
+        rejected(lambda: check_selectors(selectors.replace(f"{name} =0000", f"{name} =0030")),
+                 f"{name} beyond the GDT")
+    rejected(lambda: check_selectors(selectors.split("\r\n", 1)[1]), "missing ES")
     print("PASS: descriptor range and PTE negative fixtures (host-only)")
 
 
