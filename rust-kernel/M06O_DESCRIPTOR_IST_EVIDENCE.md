@@ -20,10 +20,12 @@ With EFER.NXE required by the paging preflight, any NX bit along a translation d
 
 The double-fault IST buffer is only **16-byte aligned**. A 16 KiB interval can therefore intersect **five** pages rather than four. The checker calculates the actual intersection count instead of assuming four aligned pages.
 
-A host-only self-test covers malformed and duplicated reports, wrong selector and TSS length, noncanonical and truncated ranges, bad physical mappings, missing PTEs, and read-only PTEs. The boot workflow requires this feature on both `max` and `qemu64` CPU profiles; existing fault, stack and ELF checks remain in place.
+After the mapping walk, the checker follows the route that a double fault takes to IST1. The TR base and limit cached by the emulated CPU must describe the reported TSS. Vector 8 must be a present DPL0 interrupt gate that selects IST1, with its handler inside the RX segment. Byte 36 of the TSS must hold the top of IST1. The offsets and gate bits are literals in the checker, so a wrong constant or field order in the guest cannot satisfy its own check.
+
+A host-only self-test covers malformed and duplicated reports, wrong selector and TSS length, noncanonical and truncated ranges, bad physical mappings, missing PTEs, read-only PTEs at every level, and wrong TR, vector 8 and TSS.IST1 values. The boot workflow requires this feature on both `max` and `qemu64` CPU profiles; existing fault, stack and ELF checks remain in place.
 
 ## Evidence limits and next dependency
 
-This proves only the reported numeric state and the observed inherited memory translations in disposable QEMU. `STR` does not expose the hidden TR cache; this snapshot does not prove its cached base. Neither does it establish the *complete* Limine entry-stack extent, global alias freedom, all reserved bits, independently authorized physical frames, mapping lifetimes under replacement tables, hardware interrupts under a new CR3, or DMA isolation.
+This proves only the reported numeric state and the observed inherited memory translations in disposable QEMU. `STR` does not expose the hidden TR cache. The host check reads the cached base and limit from QEMU's register dump, which describes the emulated CPU and not hardware. The evidence does not establish the *complete* Limine entry-stack extent, global alias freedom, all reserved bits, independently authorized physical frames, mapping lifetimes under replacement tables, hardware interrupts under a new CR3, or DMA isolation.
 
 PR #66 closed unmerged. The transition remains blocked under issue #110. A separate stage needs complete live-stack provenance and a reviewed physical-frame ownership and mapping construction mechanism before any actual CR3 transition.
