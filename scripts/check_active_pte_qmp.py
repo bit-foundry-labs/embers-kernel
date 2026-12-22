@@ -75,7 +75,7 @@ def register_rsp(text: str) -> int:
     return int(hits[0], 16)
 
 
-def inspect_entry_window(text, paused_rsp, root, read_word, physical_bits):
+def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physical_bits):
     """Cross-check the minimum Limine window at pause, under the inherited root."""
     def field(label):
         rows = [line for line in text.splitlines() if line.startswith(label)]
@@ -84,6 +84,9 @@ def inspect_entry_window(text, paused_rsp, root, read_word, physical_bits):
         return int(rows[0][len(label):], 16)
 
     entry = field("BOOTSTACK: entry RSP = ")
+    # QEMU may log the entry block again when it stops before running it.
+    logged = {int(value, 16) for value in REG_RSP.findall(entry_state)}
+    check(logged == {entry}, "captured RSP differs from the CPU at entry")
     base = field("BOOTSTACK: minimum base = ")
     offset = field("ADDRESS: HHDM offset = ")
     top = entry + 8
@@ -415,11 +418,12 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
         subprocess.run(["rustc", "--edition=2021", "research/mapping_inventory.rs",
                         "-o", checker], cwd=Path(__file__).resolve().parents[1] / "rust-kernel",
                        check=True, timeout=60)
+        entry_point, = struct.unpack_from("<Q", image, 24)
         previous = None
         for _ in range(2):
             boot = uuid.uuid4()
             expected, rows = capture_once(cpu, disk, loads, feature_stack, boot, digest,
-                                          hashlib.sha256(packaged).digest())
+                                          hashlib.sha256(packaged).digest(), entry_point)
             check_capture_controls(checker, expected, rows, previous)
             previous = rows
         print(f"PASS: {cpu} inherited LOADs matched twice; whole and three single-LOAD replays rejected")
@@ -427,17 +431,20 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
         print("  Partial evidence only. No replacement root or transition approval.")
 
 
-def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest):
+def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point):
     with tempfile.TemporaryDirectory(prefix="embers-pte-") as directory:
         location = Path(directory)
         serial = location / "serial.log"
         qmp_path = location / "qmp.sock"
+        entry_log = location / "entry.log"
+        # QEMU logs the CPU state once, before the first kernel instruction runs.
+        trace = ["-d", "cpu,exec", "-dfilter", f"{entry_point:#x}+1", "-D", str(entry_log)]
         process = subprocess.Popen([
             "qemu-system-x86_64", "-uuid", str(boot), "-cpu", cpu, "-m", "256M",
             "-cdrom", str(iso.resolve()), "-display", "none",
             "-serial", f"file:{serial}", "-monitor", "none",
             "-qmp", f"unix:{qmp_path},server=on,wait=off",
-            "-no-reboot", "-no-shutdown",
+            "-no-reboot", "-no-shutdown", *(trace if feature_stack else []),
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         monitor = None
         try:
@@ -504,7 +511,8 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest):
                 print("  Point samples ONLY: no stack extent, provenance, or lifetime proof")
             if stack_base is not None:
                 entry, base, pages = inspect_entry_window(
-                    text, register_rsp(registers), root, read_word, physical_bits)
+                    text, entry_log.read_text(), register_rsp(registers), root, read_word,
+                    physical_bits)
                 print(f"PASS: {cpu} bootstrap minimum window entry={entry:#x} base={base:#x} "
                       f"pages={pages} supervisor RW, HHDM and return slot matched, "
                       f"kind-5 pages outside initial pool={pages}")
@@ -579,8 +587,18 @@ def self_test() -> None:
     for i in range(17):
         table[0x4800 + 8 * i] = (0x100000 + i * PAGE) | 3
 
-    def probe(log=report, rsp=entry, words=table):
-        return inspect_entry_window(log, rsp, root, words.__getitem__, 40)
+    def probe(log=report, rsp=entry, words=table, logged=(entry,)):
+        state = "\n".join(f"RSP={value:016x}" for value in logged)
+        return inspect_entry_window(log, state, rsp, root, words.__getitem__, 40)
+
+    def edited(**values):
+        """Replace the named report fields, leaving every other line intact."""
+        labels = {"entry": "BOOTSTACK: entry RSP = ", "base": "BOOTSTACK: minimum base = ",
+                  "hhdm": "ADDRESS: HHDM offset = ", "early": "PAGING: observed BSP RSP = "}
+        log = report
+        for name, value in values.items():
+            log = re.sub(re.escape(labels[name]) + "0x[0-9a-f]{16}", f"{labels[name]}0x{value:016x}", log)
+        return log
 
     check(probe() == (entry, start, 17), "wrong bootstrap coverage")
     rejected(lambda: probe(report.split("\n", 1)[1]), "invalid or duplicated")
@@ -596,6 +614,24 @@ def self_test() -> None:
         rejected(lambda: probe(words={**table, leaf: table[leaf] & ~2}), "supervisor writable")
     user = {k: v | 4 for k, v in table.items() if k != entry - direct}
     rejected(lambda: probe(words=user), "supervisor writable")
+    for table_cell in (0x1800, 0x2000, 0x3000):
+        rejected(lambda: probe(words={**table, table_cell: table[table_cell] & ~2}), "supervisor writable")
+    # A shim that pushes before the capture reports a lower, still aligned RSP.
+    check(probe(logged=(entry, entry)) == (entry, start, 17), "repeated entry log rejected")
+    for logged in ((), (entry + 16,), (entry, entry + 16)):
+        rejected(lambda: probe(logged=logged), "captured RSP differs")
+    rejected(lambda: probe(report.replace(f"0x{entry:016x}", f"0x{entry:016X}")), "invalid or duplicated")
+    rejected(lambda: probe(edited(base=start + PAGE)), "invalid entry window")
+    rejected(lambda: probe(edited(entry=entry + 8, base=start + 8), logged=(entry + 8,)), "invalid entry window")
+    hole = 0x0000800000000010
+    rejected(lambda: probe(edited(entry=hole + 65528, base=hole), logged=(hole + 65528,)), "invalid entry window")
+    for offset in (direct - PAGE, direct + 8, direct + 0x200000):
+        rejected(lambda: probe(edited(hhdm=offset)), "invalid stack HHDM span")
+    high = direct + PHYSICAL_RAM + 16
+    rejected(lambda: probe(edited(entry=high + 65528, base=high), logged=(high + 65528,)), "invalid stack HHDM span")
+    rejected(lambda: probe(edited(early=start)), "RSP outside")
+    for rsp in (entry - 4, entry + 8):
+        rejected(lambda: probe(rsp=rsp), "RSP outside")
 
     # Guard against false positives from unrelated failures or broken fixtures.
     try:

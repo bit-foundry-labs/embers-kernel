@@ -485,6 +485,8 @@ mod stack_survival {
     // Synthetic bootstrap lifetime only. Assume a complete ordered trace, one
     // active CPU and one outstanding reference into the stack. Neither the
     // trace nor its consumer set can be inferred from two RSP samples.
+    // A value stored on the stack is outstanding too, even when no Rust
+    // reference points to it. KernelState is one in the current kernel.
     #[derive(Clone, Copy)]
     enum Event {
         CpuLeftStack,
@@ -561,6 +563,7 @@ mod stack_survival {
             assert!(!retained_through_last_use(BASE, &[first]));
             assert!(!retained_through_last_use(BASE, &[first, first, last]));
             assert!(retained_through_last_use(BASE, &[first, last]));
+            assert!(!retained_through_last_use(BASE + PAGE, &[first, last]));
         }
     }
 }

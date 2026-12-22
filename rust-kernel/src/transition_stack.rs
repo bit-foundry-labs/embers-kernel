@@ -123,7 +123,15 @@ mod tests {
         for bad in [base, base - 8, entry + 8, entry - 1] {
             assert_eq!(minimum_stack_base(entry, bad), None);
         }
-        for bad in [0x1008, entry - 8, 0x0000_8000_0000_0008, u64::MAX] {
+        // 0xfff8 gives a null base; 0xffff_8000_0000_7ff8 starts in the canonical hole.
+        for bad in [
+            0x1008,
+            0xfff8,
+            entry - 8,
+            0x0000_8000_0000_0008,
+            0xffff_8000_0000_7ff8,
+            u64::MAX,
+        ] {
             assert_eq!(minimum_stack_base(bad, bad), None);
         }
     }

@@ -311,6 +311,19 @@ mod tests {
         assert_eq!(check(&[stack, region(base + 1, 1, 0)], base), None);
         assert_eq!(check(&[region(base, 16 * page, 5)], base + 16), None);
         assert_eq!(check(&[region(base + 16, 17 * page, 5)], base + 16), None);
+        // The descriptor stops inside the last page, which stays partly unclassified.
+        assert_eq!(check(&[region(base, 17 * page - 1, 5)], base + 16), None);
+        // Overlap with the pool's last frame counts, but touching its first does not.
+        let tail = region(base - page, 17 * page, 5);
+        assert_eq!(check(&[tail], tail.base), None);
+        let below = region(usable.base - 16 * page, 16 * page, 5);
+        assert_eq!(check(&[below], below.base), Some(16));
+        assert_eq!(check(&[stack, region(base + 40 * page, 0, 5)], base), None);
+        // One entry over the supported maximum is rejected, not ignored.
+        let mut full = [region(0, 1, 1); MAX_BOOT_REGIONS + 1];
+        full[0] = stack;
+        assert_eq!(check(&full[..MAX_BOOT_REGIONS], base), Some(16));
+        assert_eq!(check(&full, base), None);
         assert_eq!(check(&[stack], u64::MAX - 65535), None);
         assert_eq!(check(&[stack, region(u64::MAX, 1, 5)], base), None);
         for slot in 0..17 {
