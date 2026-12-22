@@ -1,12 +1,12 @@
 # M06o: Read-only live descriptor and IST1 mapping evidence
 
-**Scope:** An opt-in x86-64/QEMU experiment under Limine's inherited CR3. It does not construct or install page tables, switch RSP, or change normal boot.
+**Scope:** An opt-in x86-64/QEMU experiment under Limine's inherited CR3. It does not construct or install page tables or switch RSP. Normal boot shares one change with it: the segment and task register loads in `install` now tell the compiler that they access memory. The default ELF was byte-identical before and after that change.
 
 ## Guest observation
 
 The `descriptor-evidence` feature runs after GDT/TSS/IDT installation on the single bootstrap CPU. It samples GDTR and IDTR via `SGDT`/`SIDT` and the task register selector via `STR`. The observed GDT/IDT bases and limits must match the kernel statics; the selector must be the installed TSS selector. A raw unaligned read of TSS.IST1 must equal the top of the private 16 KiB double-fault stack.
 
-Only this opt-in feature reports the start and length of the four live objects: GDT (40 bytes), IDT (4096 bytes), TSS (104 bytes), and IST1 (16384 bytes). A mismatch emits ERROR and halts, not READY.
+Only this opt-in feature reports the start and length of the four live objects: GDT (40 bytes), IDT (4096 bytes), TSS (104 bytes), and IST1 (16384 bytes). A mismatch emits ERROR and halts, not READY. The host check then fails at once and prints that line.
 
 ## Host mapping checks
 

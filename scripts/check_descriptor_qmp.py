@@ -72,6 +72,12 @@ def descriptor_ranges(serial: str, loads: list[dict[str, int]]) -> dict[str, tup
     return result
 
 
+def guest_error(serial: str) -> str | None:
+    """Return the first finished ERROR line. The guest halts after writing it."""
+    found = re.search(r"^(ERROR: .+)\n", serial, re.M)
+    return found and found[1]
+
+
 class PageCounts(NamedTuple):
     total: int
     nx: int
@@ -162,6 +168,8 @@ def run(cpu: str, iso: Path, elf: Path) -> None:
                     serial = serial_path.read_text(errors="replace")
                     if READY in serial:
                         break
+                    error = guest_error(serial)
+                    check(error is None, f"feature guest halted: {error}")
                 time.sleep(0.05)
             else:
                 raise ValueError("feature guest did not report READY within 15 seconds")
@@ -227,6 +235,12 @@ def self_test() -> None:
     lines += ["DESCRIPTOR: TR selector = 0x0000000000000018", ACCEPTED, READY]
     valid = "\n".join(lines) + "\n"
     ranges = descriptor_ranges(valid, loads)
+
+    # The host reads the log while the guest writes it, so wait for the line end.
+    halted = "ERROR: descriptor state disagrees with statics"
+    check(guest_error(valid) is None, "error reported for a valid log")
+    check(guest_error("BOOT: started\n" + halted) is None, "unfinished error line reported")
+    check(guest_error("BOOT: started\n" + halted + "\n") == halted, "guest error not reported")
 
     root = 0x1000
     indices = [(rw >> shift) & 511 for shift in (39, 30, 21, 12)]
