@@ -26,6 +26,10 @@ This is a research sequence, not a release schedule. Work is tracked in issues a
 - Shadow policy vs. deterministic baseline, with p50/p99, starvation, overhead and fault injection.
 - Optional accelerator broker, after device isolation and DMA ownership semantics are implemented.
 
+## Parallel host research
+
+[Geometric and emergent computing](geometric-computing/README.md) starts with a [16-node topology comparison](geometric-computing/D0.md), then tests when local work transfers stall. This exploratory work leaves the isolation milestones and kernel scheduling policy unchanged.
+
 ## Read before proposing a large subsystem
 - [Closed architecture research PR #3](https://github.com/bit-foundry-labs/embers-kernel/pull/3) preserves earlier proposals as historical context, **not implemented guarantees**.
 - [Research issue #4](https://github.com/bit-foundry-labs/embers-kernel/issues/4) defines the initial benchmark questions.
