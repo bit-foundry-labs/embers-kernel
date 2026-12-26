@@ -104,7 +104,7 @@ fn replay(history: u8, rule: Rule, mut budget: u8) -> (bool, u8) {
         let epoch = service.epoch;
         let proof = Evidence { epoch, eligible: 3 };
         let request = match rule {
-            Rule::Value { errors, fee, assumed } if consult(&memory, budget, 8 - t, fee) => {
+            Rule::Value { errors, fee, assumed } if consult(&memory, budget, 8 - t, fee, assumed) => {
                 Some((errors, fee))
             }
             Rule::Assisted { errors, fee } | Rule::Reserved { errors, fee }
