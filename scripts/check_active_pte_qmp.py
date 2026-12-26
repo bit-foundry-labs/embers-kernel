@@ -285,6 +285,37 @@ def feature_stack_base(serial: str, loads: list[dict[str, int]]) -> int:
     return base
 
 
+def probe_symbol(symbols, feature):
+    name = "EMBERS_M06_PROBE_STORAGE"
+    rows = [line.split() for line in symbols.splitlines() if line.split()[-1:] == [name]]
+    if not feature:
+        check(not rows, "probe storage present in normal kernel")
+        return None
+    check(len(rows) == 1 and len(rows[0]) == 4, "missing or ambiguous probe storage")
+    address, size, kind, _ = rows[0]
+    check(kind in ("b", "B") and int(size, 16) == STACK_BYTES + PAGE,
+          "unexpected probe storage section or size")
+    return int(address, 16)
+
+
+def inspect_state_slot(symbol, stack, rw, candidate, root, read_word, physical_bits):
+    """Check the unused fifth page without reading or writing its contents."""
+    check(symbol == stack, "probe symbol differs from logged stack")
+    slot = stack + STACK_BYTES
+    end = slot + PAGE
+    check(rw["vaddr"] + rw["filesz"] <= stack and end <= rw["vaddr"] + rw["memsz"],
+          "probe storage exceeds zero-fill range")
+    expected = candidate[0] + slot - rw["vaddr"]
+    check(expected % PAGE == 0 and expected + PAGE <= candidate[1],
+          "invalid state slot physical candidate")
+    for va in (slot, end - 1):
+        phys, chain = walk_4k_only(root, va, read_word, physical_bits)
+        check(phys == expected + va - slot, "state slot backing mismatch")
+        check(all(pte & 2 for pte in chain) and not all(pte & 4 for pte in chain),
+              "state slot requires supervisor writable mappings")
+    return expected
+
+
 def inspect_feature_stack(base: int, loads: list[dict[str, int]],
                           candidates: list[tuple[int, int]],
                           root: int, read_word,
@@ -456,6 +487,9 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
                         "/boot/embers.elf", embedded], check=True, timeout=30)
         packaged = embedded.read_bytes()
         check(packaged == image, "ELF differs from the kernel packaged in the ISO")
+        symbols = subprocess.run(["nm", "-S", "--defined-only", embedded],
+                                 capture_output=True, text=True, check=True, timeout=10)
+        storage = probe_symbol(symbols.stdout, feature_stack)
         checker = work / "check-loads"
         subprocess.run(["rustc", "--edition=2021", "research/mapping_inventory.rs",
                         "-o", checker], cwd=Path(__file__).resolve().parents[1] / "rust-kernel",
@@ -465,8 +499,9 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
         previous_stack = None
         for _ in range(2):
             boot = uuid.uuid4()
-            expected, rows, stack = capture_once(cpu, disk, loads, feature_stack, boot, digest,
-                                          hashlib.sha256(packaged).digest(), entry_point)
+            expected, rows, stack = capture_once(
+                cpu, disk, loads, feature_stack, boot, digest,
+                hashlib.sha256(packaged).digest(), entry_point, storage)
             check_capture_controls(checker, expected, rows, previous)
             if feature_stack:
                 check(stack is not None, "missing bootstrap stack capture")
@@ -478,7 +513,7 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
         print("  Partial evidence only. No replacement root or transition approval.")
 
 
-def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point):
+def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point, storage):
     with tempfile.TemporaryDirectory(prefix="embers-pte-") as directory:
         location = Path(directory)
         serial = location / "serial.log"
@@ -570,6 +605,10 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                     f"RW-chain={rw},NX-bit-seen={nx}"
                     for rw, nx in sorted(stack_rights)
                 )
+                frame = inspect_state_slot(storage, stack_base, loads[2], candidates[2],
+                                           root, read_word, physical_bits)
+                print(f"PASS: {cpu} unused state slot frame={frame:#x} matches ELF BSS, "
+                      "supervisor RW under inherited root")
                 print(f"PASS: feature-only stack 4 pages/8 endpoints mapped in {cpu}")
                 print(f"  BSS stack VA=0x{stack_base:016x}; observed PTE bits: {rights}")
             print("  QEMU host observation, NOT verified effective permissions or ownership")
@@ -764,6 +803,29 @@ def self_test() -> None:
     assert inspect_feature_stack(
         stack_start, feature_loads, feature_candidates, root,
         feature_leaves.__getitem__, 40) == {(True, False)}
+    symbol = f"{stack_start:x} 5000 B EMBERS_M06_PROBE_STORAGE\n"
+    assert probe_symbol("", False) is None
+    assert probe_symbol(symbol, True) == stack_start
+    rejected(lambda: probe_symbol(symbol, False), "probe storage present")
+    rejected(lambda: probe_symbol("", True), "missing or ambiguous")
+    rejected(lambda: probe_symbol(symbol + symbol, True), "missing or ambiguous")
+    rejected(lambda: probe_symbol(symbol.replace(" 5000 ", " 4000 "), True), "unexpected probe")
+    rw = dict(feature_loads[2], filesz=PAGE, memsz=6 * PAGE)
+    cell = 0x4000 + indices[3] * 8 + 9 * 8
+    slot_cells = {**feature_leaves, cell: 0x0FF4D003}
+
+    def slot_check(words=slot_cells, address=stack_start, segment=rw):
+        return inspect_state_slot(address, stack_start, segment, (0x0FF48000, 0x0FF4E000),
+                                  root, words.__getitem__, 40)
+
+    assert slot_check() == 0x0FF4D000
+    rejected(lambda: slot_check(address=stack_start + PAGE), "probe symbol differs")
+    rejected(lambda: slot_check(segment=dict(rw, memsz=6 * PAGE - 1)), "zero-fill range")
+    rejected(lambda: slot_check(segment=dict(rw, filesz=PAGE + 1)), "zero-fill range")
+    rejected(lambda: slot_check({**slot_cells, cell: 0x0FF4C003}), "state slot backing")
+    rejected(lambda: slot_check({**slot_cells, cell: 0}), "nonpresent page")
+    rejected(lambda: slot_check({**slot_cells, cell: 0x0FF4D001}), "state slot requires")
+    rejected(lambda: slot_check({k: v | 4 for k, v in slot_cells.items()}), "state slot requires")
     rejected(lambda: feature_stack_base("", feature_loads), "feature-stack log missing or duplicated")
     rejected(lambda: feature_stack_base(feature_log + feature_log,
                                         feature_loads), "feature-stack log missing or duplicated")
@@ -868,7 +930,7 @@ def self_test() -> None:
     # At MAXPHYADDR 52 there is no out-of-width bit within PTE bits 51:12.
     assert test_mutated_captured_entries(root, va, cells.__getitem__, 52) == 0
 
-    print("PASS: ELF, MAXPHYADDR, feature-stack, and BSP RSP QMP rejection fixtures (no live QEMU)")
+    print("PASS: ELF, MAXPHYADDR, feature-stack, state slot and BSP RSP QMP rejection fixtures (no live QEMU)")
 
 
 if __name__ == "__main__":
