@@ -38,6 +38,48 @@ The script expects RevocationSafe to pass and RevocationBuggy to fail *specifica
 
 These tests show the bounded model checker remains sensitive to three particular missing guards; they do **not** prove the safe model is complete, establish a runtime Rust revocation implementation, or authenticate actual accelerator quiescence. A successful Python companion run **does not** establish that TLC parsed or checked the TLA+ files.
 
+## Two-section release after revocation
+
+Can A change owners while B still has a device operation? The separate
+[SectionRelease model](SectionRelease.tla) starts with one admitted operation
+per extent. Close blocks new work on the pair. Admission and subsequent
+allocation are outside this model. The original RevocationSafe checks remain
+in place.
+
+Two distinct extents may share an effect path. Until a trusted observation
+establishes separation, the guard waits for both. For each required extent
+it checks CPU release, device retirement, deferred copy completion and a
+current translation acknowledgement. A cancellation request changes none
+of those facts. The copy obligation exists from the start, so the gap between
+retirement and callback execution cannot look empty.
+
+Run the same pinned TLC command above. The safe configuration checks TypeOK
+and NoOldEffect against outstanding effects and actual coupling. The checker
+keeps deadlock detection enabled for this module and permits stuttering at
+full reuse. Inspect `.check-logs/section-*.log` for the traces.
+
+| Configuration | Expected result |
+| --- | --- |
+| none | No invariant violation. The reference run visited 9,904 distinct states. |
+| localOnly | Ignoring coupling can expose A to work on B. |
+| cancelIsDrain | A request to stop can precede retirement. |
+| skipCopy | A retired command can leave a software copy outstanding. |
+| staleAck | An old epoch cannot certify the current translation. |
+
+The four fault settings must each violate NoOldEffect. Two additional runs
+with faults disabled negate desired outcomes and require TLC to reach them.
+The partial witness reuses A while an independent B is still outstanding
+with cancellation requested. The shared witness reuses both after draining.
+These traces establish possibility, not eventual progress.
+
+This is one bounded handoff with fixed topology, truthful evidence, two
+receipt epochs and no newly spawned effects. There is no fairness, hardware
+or performance claim. If an old operation can acquire an untracked alias,
+or a provider cannot attest its scope, the model cannot justify a split.
+Review the distinction between completion and finality alongside
+[QUIETUS (preprint)](https://arxiv.org/abs/2612.04862) and the
+[railway sequential release study](https://doi.org/10.1007/978-3-319-17581-2_15).
+
 ## Invariants modeled
 
 - No untracked commit after a revocation; previously admitted tracked work may finish.

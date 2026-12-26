@@ -39,3 +39,34 @@ fi
 python3 check_mutations.py --self-test
 python3 check_mutations.py "$JAR"
 echo "PASS: corrected TLA+ invariants; broken model and three guard mutants produced expected counterexamples"
+
+# The section model explicitly stutters at full reuse. Keep deadlock checking on.
+section_tlc() {
+  java -Xmx512m -jar "$JAR" -workers 1 -config "$1" SectionRelease.tla
+}
+section_tlc SectionRelease.cfg | tee .check-logs/section-safe.log
+
+# Exit 12 is an invariant violation in the pinned TLC. A parse failure,
+# another invariant or a missing witness must fail the entire check.
+expect_section_trace() {
+  local fault="$1" expected="$2" label="$3" status=0
+  local cfg=".check-logs/section-$label.cfg" log=".check-logs/section-$label.log"
+  sed "s/^CONSTANT Fault = \"none\"$/CONSTANT Fault = \"$fault\"/" SectionRelease.cfg > "$cfg"
+  grep -Fxq "CONSTANT Fault = \"$fault\"" "$cfg"
+  if [[ "$fault" == none ]]; then
+    printf '\nINVARIANT %s\n' "$expected" >> "$cfg"
+  fi
+  section_tlc "$cfg" > "$log" 2>&1 || status=$?
+  if [[ "$status" != 12 ]] || ! grep -Fxq "Error: Invariant $expected is violated." "$log"; then
+    echo "Unexpected TLC result for $label (exit $status, expected $expected)" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+  echo "PASS: section $label produced $expected trace"
+}
+
+for fault in localOnly cancelIsDrain skipCopy staleAck; do
+  expect_section_trace "$fault" NoOldEffect "$fault"
+done
+expect_section_trace none NoPartialWitness partial
+expect_section_trace none NoSharedWitness shared
