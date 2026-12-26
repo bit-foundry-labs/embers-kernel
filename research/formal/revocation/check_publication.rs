@@ -19,7 +19,7 @@ impl View {
 
 // Only the pinned TLC DOT subset is accepted. Keep ground-truth coupling
 // out of the policy input. B is permanently busy in this experiment.
-fn decode(label: &str) -> View {
+fn decode(label: &str) -> (View, bool) {
     let label = label.replace("\\\"", "\"");
     let mut fields = BTreeMap::new();
     for item in label.split("\\n") {
@@ -52,15 +52,16 @@ fn decode(label: &str) -> View {
     let revision = fields["revision"].parse::<u8>().unwrap();
     let sampled = fields["sampled"].parse::<u8>().unwrap();
     assert!(sampled <= revision && revision <= 2);
-    let _truth = flag("shared");
+    let actual_coupling = flag("shared");
     let snapshot = flag("known").then_some((sampled, flag("sawShared")));
     let (cpu, device, copies) = (cleared("cpu"), cleared("device"), cleared("copies"));
-    View {
+    let view = View {
         revision,
         snapshot,
         drained: cpu && device && copies && acknowledged,
         released,
-    }
+    };
+    (view, actual_coupling)
 }
 
 fn main() {
@@ -81,19 +82,28 @@ fn main() {
     assert_eq!((states.len(), edges.len()), (291, 1278));
     let mut permitted = BTreeSet::new();
     for (from, to) in edges {
-        if !states[from].released && states[to].released {
+        if !states[from].0.released && states[to].0.released {
             permitted.insert(from);
         }
     }
     assert_eq!(permitted.len(), 3);
     let mut cached = 0;
     let mut wrapped = 0;
-    for (id, view) in states {
+    let mut coupled_cached = 0;
+    let mut coupled_wrapped = 0;
+    for (id, (view, coupled)) in states {
         let expected = permitted.contains(id);
         assert_eq!(view.can_publish(|a, b| a == b), expected, "{id}: {view:?}");
-        cached += usize::from(view.can_publish(|_, _| true) && !expected);
-        wrapped += usize::from(view.can_publish(|a, b| a % 2 == b % 2) && !expected);
+        let extra_cached = view.can_publish(|_, _| true) && !expected;
+        let extra_wrapped = view.can_publish(|a, b| a % 2 == b % 2) && !expected;
+        cached += usize::from(extra_cached);
+        wrapped += usize::from(extra_wrapped);
+        coupled_cached += usize::from(coupled && extra_cached);
+        coupled_wrapped += usize::from(coupled && extra_wrapped);
+        assert!(!(coupled && expected), "published while B can reach A");
     }
     assert_eq!((cached, wrapped), (6, 2));
+    assert_eq!((coupled_cached, coupled_wrapped), (3, 1));
+    println!("PASS: coupled extra permits: 3 cached, 1 parity");
     println!("PASS: 291 publication decisions, 3 permits, 6 cached and 2 parity disagreements");
 }

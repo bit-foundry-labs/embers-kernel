@@ -134,8 +134,10 @@ a snapshot and local clearance evidence, never the actual coupling.
 It must agree at all 291 states, including the three permitted sources.
 Ignoring revision freshness must yield six extra permits, comparing
 parity two. These are disagreements with the strict policy. Some stale
-observations happen to remain true, so these counts are not counts of
-physical hazards. The parser depends on this TLC version and config.
+observations happen to remain true. A separate oracle checks that three
+of the six and one of the two occur while B can actually reach A in the
+model. The oracle also rejects any coupled permit by the checked guard.
+These counts describe reachable states, not hardware failure rates. The parser depends on this TLC version and config.
 
 This compares publication eligibility only. It does not check the other
 Rust transitions, obtain real kernel traces or establish liveness in Rust.
