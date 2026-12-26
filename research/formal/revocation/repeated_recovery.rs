@@ -120,6 +120,7 @@ fn main() {
     assert!(same_route > 0);
     println!("PASS: {histories} two-failure histories, {fallback} fallbacks, {same_route} same-route renewals");
     compare_budgets();
+    hidden_contention();
 }
 
 #[derive(Clone, Copy)]
@@ -207,5 +208,83 @@ fn compare_budgets() {
         }
         assert_eq!(cells, expected, "{name}");
         println!("{name}: {cells:?} (neither, alternative only, first only, both)");
+    }
+}
+
+// Two routes have equal visible cost. One incurs four extra units of
+// contention, revealed only after selection. Given two routes, the observed
+// charge identifies the previous cheap route. The local rule repeats it.
+// The synthetic signal is generated outside the decision function.
+fn replay_hidden(cheap: [u8; 2], signal: Option<[u8; 2]>, fee: u8) -> bool {
+    let mut service = Service::default();
+    let mut balance = 6u8;
+    let mut local = 0;
+    for (i, winner) in cheap.into_iter().enumerate() {
+        service.fail();
+        let epoch = service.epoch;
+        let proof = Evidence { epoch, eligible: 3 };
+        let route = match signal {
+            Some(hints) => choose(proof, Some(Hint { epoch, route: hints[i] })).unwrap(),
+            None => local,
+        };
+        let work = if route == winner { 1 } else { 5 };
+        let charge = work + if signal.is_some() { fee } else { 0 };
+        let Some(left) = balance.checked_sub(charge) else {
+            assert_eq!(service.active, None);
+            return false;
+        };
+        balance = left;
+        assert!(service.publish(proof, Some(Grant { epoch, route })));
+        local = if work == 1 { route } else { route ^ 1 };
+    }
+    true
+}
+
+fn hidden_contention() {
+    // Each contention pattern has two equally weighted initial routes.
+    // Independent contention pools both patterns. Each pair has 100
+    // equally weighted error draws, including duplicates for linked errors.
+    for (pattern, changes, baseline) in [
+        ("stable", &[0u8][..], 200usize),
+        ("alternating", &[1][..], 100),
+        ("independent", &[0, 1][..], 300),
+    ] {
+        for linked in [false, true] {
+            for correct in [5usize, 7, 9, 10] {
+                for fee in 0..=3 {
+                    let mut cells = [0usize; 4];
+                    for &change in changes {
+                        for start in 0..2 {
+                            let cheap = [start, start ^ change];
+                            let local = replay_hidden(cheap, None, 0);
+                            for x in 0..10 {
+                                for y in 0..10 {
+                                    let second = if linked { x } else { y };
+                                    let hints = [
+                                        cheap[0] ^ u8::from(x >= correct),
+                                        cheap[1] ^ u8::from(second >= correct),
+                                    ];
+                                    let ok = replay_hidden(cheap, Some(hints), fee);
+                                    cells[2 * usize::from(local) + usize::from(ok)] += 1;
+                                }
+                            }
+                        }
+                    }
+                    // With no fee one miss fits. A positive fee leaves
+                    // room for zero misses, and three units is prohibitive.
+                    let hits = if linked { 10 * correct } else { correct * correct };
+                    let wins = match fee {
+                        0 => 20 * correct - hits,
+                        1 | 2 => hits,
+                        _ => 0,
+                    };
+                    let total = changes.len() * 200;
+                    let both = baseline * wins / 100;
+                    let gained = (total - baseline) * wins / 100;
+                    assert_eq!(cells, [total - baseline - gained, gained, baseline - both, both]);
+                    println!("{pattern} linked={linked} correct={correct}/10 fee={fee} cells={cells:?}");
+                }
+            }
+        }
     }
 }
