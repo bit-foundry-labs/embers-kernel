@@ -482,20 +482,23 @@ mod stack_survival {
         assert!(!covers_stack(&candidate, start));
     }
 
-    // Synthetic bootstrap lifetime only. Assume a complete ordered trace, one
-    // active CPU and one outstanding reference into the stack. Neither the
-    // trace nor its consumer set can be inferred from two RSP samples.
-    // A value stored on the stack is outstanding too, even when no Rust
-    // reference points to it. KernelState is one in the current kernel.
+    // Reuse the small, noncontiguous fixture for a synthetic lifetime test.
+    // It does not describe the size or backing of the real Limine stack.
+    // In src/main.rs, check_boot_memory returns (allocator, map). Both move
+    // into KernelState. On the successful path run_kernel checks boot_regions()
+    // and then reservation(0). Ending the slice borrow does not retire the
+    // allocator. Assume both values need the old storage until their respective
+    // last uses. Source order alone cannot establish physical placement.
     #[derive(Clone, Copy)]
     enum Event {
         CpuLeftStack,
-        LastBorrowEnded,
+        MapUseEnded,
+        AllocatorUseEnded,
         FrameReassigned(u64),
     }
 
-    // A successful trace discharges only these two retention obligations.
-    // It never grants permission to reclaim a physical frame.
+    // Assume one CPU and a complete ordered trace of these three obligations.
+    // No RSP sample supplies that trace. Success never authorizes reclamation.
     fn retained_through_last_use(start: u64, events: &[Event]) -> bool {
         let Some(end) = start.checked_add(BYTES) else {
             return false;
@@ -505,26 +508,41 @@ mod stack_survival {
         }
         let pages = (end - BASE).div_ceil(PAGE) as usize;
         let mut active = true;
-        let mut borrowed = true;
+        let mut map_live = true;
+        let mut allocator_live = true;
         for &event in events {
             match event {
                 Event::CpuLeftStack if active => active = false,
-                Event::LastBorrowEnded if borrowed => borrowed = false,
+                Event::MapUseEnded if map_live => map_live = false,
+                Event::AllocatorUseEnded if allocator_live => allocator_live = false,
                 Event::FrameReassigned(frame) if frame.is_multiple_of(PAGE) => {
-                    if (active || borrowed) && FRAMES[..pages].contains(&frame) {
+                    let needed = active || map_live || allocator_live;
+                    if needed && FRAMES[..pages].contains(&frame) {
                         return false;
                     }
                 }
                 _ => return false,
             }
         }
-        !active && !borrowed
+        !active && !map_live && !allocator_live
+    }
+
+    // Permutations test independence, not possible execution orders of main.rs.
+    fn completion_orders() -> [[Event; 3]; 6] {
+        use Event::{AllocatorUseEnded as A, CpuLeftStack as C, MapUseEnded as M};
+
+        [
+            [C, M, A],
+            [C, A, M],
+            [M, C, A],
+            [M, A, C],
+            [A, C, M],
+            [A, M, C],
+        ]
     }
 
     #[test]
     fn matching_stack_mappings_cannot_establish_frame_lifetime() {
-        use Event::{CpuLeftStack, FrameReassigned, LastBorrowEnded};
-
         let old = stack_root(0x1000);
         let candidate = stack_root(0x9000);
         for offset in [0, 16, PAGE - 16] {
@@ -534,17 +552,16 @@ mod stack_survival {
             assert!(covers_stack(&candidate, start));
             for (slot, frame) in FRAMES.into_iter().enumerate() {
                 let outside = offset == 0 && slot == 4;
-                let reuse = FrameReassigned(frame);
-                for [first, last] in [
-                    [CpuLeftStack, LastBorrowEnded],
-                    [LastBorrowEnded, CpuLeftStack],
-                ] {
+                let reuse = Event::FrameReassigned(frame);
+                for [first, second, last] in completion_orders() {
                     let check = |events: &[Event]| retained_through_last_use(start, events);
-                    assert_eq!(check(&[reuse, first, last]), outside);
-                    assert_eq!(check(&[first, reuse, last]), outside);
-                    assert!(check(&[first, last, reuse]));
+                    assert_eq!(check(&[reuse, first, second, last]), outside);
+                    assert_eq!(check(&[first, reuse, second, last]), outside);
+                    assert_eq!(check(&[first, second, reuse, last]), outside);
+                    assert!(check(&[first, second, last, reuse]));
                     // Later reuse cannot erase an earlier violation.
-                    assert_eq!(check(&[first, reuse, last, reuse]), outside);
+                    assert_eq!(check(&[first, reuse, second, last, reuse]), outside);
+                    assert_eq!(check(&[first, second, reuse, last, reuse]), outside);
                 }
             }
         }
@@ -552,18 +569,17 @@ mod stack_survival {
 
     #[test]
     fn missing_or_repeated_stack_completion_is_inconclusive() {
-        use Event::{CpuLeftStack, LastBorrowEnded};
-
-        for [first, last] in [
-            [CpuLeftStack, LastBorrowEnded],
-            [LastBorrowEnded, CpuLeftStack],
-        ] {
+        let check = |events: &[Event]| retained_through_last_use(BASE, events);
+        for [first, second, last] in completion_orders() {
             let invalid = Event::FrameReassigned(FRAMES[0] + 1);
-            assert!(!retained_through_last_use(BASE, &[invalid, first, last]));
-            assert!(!retained_through_last_use(BASE, &[first]));
-            assert!(!retained_through_last_use(BASE, &[first, first, last]));
-            assert!(retained_through_last_use(BASE, &[first, last]));
-            assert!(!retained_through_last_use(BASE + PAGE, &[first, last]));
+            assert!(!check(&[invalid, first, second, last]));
+            assert!(!check(&[first]));
+            assert!(!check(&[first, second]));
+            assert!(!check(&[first, first, second, last]));
+            assert!(!check(&[first, second, first]));
+            assert!(check(&[first, second, last]));
+            let outside = BASE + PAGE;
+            assert!(!retained_through_last_use(outside, &[first, second, last]));
         }
     }
 }
