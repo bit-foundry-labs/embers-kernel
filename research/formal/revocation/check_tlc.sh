@@ -26,8 +26,17 @@ printf '%s  %s\n' "$EXPECTED_SHA256" "$JAR" | sha256sum --check --status || {
 }
 cd "$MODEL_DIR"
 mkdir -p .check-logs
-java -Xmx512m -jar "$JAR" -deadlock -workers 1 -config RevocationSafe.cfg RevocationSafe.tla | tee .check-logs/safe.log
-if java -Xmx512m -jar "$JAR" -deadlock -workers 1 -config RevocationBuggy.cfg RevocationBuggy.tla >.check-logs/buggy.log 2>&1; then
+# TLC 1.7.4 can reuse a timestamp when consecutive checks start within
+# one second. Give each invocation a separate metadata root.
+metadata_root="$(mktemp -d)"
+trap 'rm -rf -- "$metadata_root"' EXIT
+run_tlc() {
+  local metadata
+  metadata="$(mktemp -d "$metadata_root/case.XXXXXXXX")" || return 1
+  java -Xmx512m -jar "$JAR" -metadir "$metadata" "$@"
+}
+run_tlc -deadlock -workers 1 -config RevocationSafe.cfg RevocationSafe.tla | tee .check-logs/safe.log
+if run_tlc -deadlock -workers 1 -config RevocationBuggy.cfg RevocationBuggy.tla >.check-logs/buggy.log 2>&1; then
   echo "Unexpectedly passed: vulnerable model produced no violation" >&2
   exit 1
 fi
@@ -42,7 +51,7 @@ echo "PASS: corrected TLA+ invariants; broken model and three guard mutants prod
 
 # The section model explicitly stutters at full reuse. Keep deadlock checking on.
 section_tlc() {
-  java -Xmx512m -jar "$JAR" -workers 1 -config "$1" SectionRelease.tla
+  run_tlc -workers 1 -config "$1" SectionRelease.tla
 }
 section_tlc SectionRelease.cfg | tee .check-logs/section-safe.log
 
@@ -84,7 +93,7 @@ check_progress() {
   grep -Fxq "CONSTANT MaxEdits = $edits" "$base.cfg"
   grep -Fxq "SPECIFICATION $spec" "$base.cfg"
   grep -Fxq 'PROPERTY IndependentProgress' "$base.cfg"
-  java -Xmx512m -jar "$JAR" -workers 1 -config "$base.cfg" ReleaseProgress.tla \
+  run_tlc -workers 1 -config "$base.cfg" ReleaseProgress.tla \
     > "$base.log" 2>&1 || status=$?
   case "$expected" in
     0) marker='Model checking completed. No error has been found.' ;;
