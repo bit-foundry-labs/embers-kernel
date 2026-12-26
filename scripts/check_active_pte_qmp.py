@@ -2,7 +2,7 @@
 """Inspect inherited ELF and opt-in stack mappings via paused QEMU QMP reads.
 
 The monitor never dereferences guessed guest pointers or modifies page tables.
-Only present 4 KiB leaf chains are supported; unsupported formats fail closed.
+ELF leaves must be 4 KiB; inherited stack walks also accept 2 MiB leaves.
 QEMU observation is not a formal hardware proof or DMA isolation evidence.
 """
 
@@ -98,7 +98,7 @@ def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physica
         check(rsp % 8 == 0 and base + 8 <= rsp <= entry, "RSP outside minimum stack")
     pages = set()
     for va in segment_probe_points({"vaddr": base, "memsz": top - base}):
-        physical, chain = walk_4k_only(root, va, read_word, physical_bits)
+        physical, chain = walk_4k_only(root, va, read_word, physical_bits, allow_stack_2m=True)
         check(physical == va - offset, "bootstrap frame differs from HHDM candidate")
         check(all(pte & 2 for pte in chain) and not all(pte & 4 for pte in chain),
               "bootstrap window requires supervisor writable mappings")
@@ -126,7 +126,7 @@ def inspect_bsp_stack_samples(early_rsp: int, live_rsp: int,
         check(canonical_48(rsp - 8), f"{name} RSP underflowed into canonical hole")
         frames = set()
         for va in (rsp - 8, rsp - 1):
-            phys, chain = walk_4k_only(root, va, read_word, physical_bits)
+            phys, chain = walk_4k_only(root, va, read_word, physical_bits, allow_stack_2m=True)
             check(phys < PHYSICAL_RAM,
                   f"{name} RSP translation exceeds observed QEMU RAM")
             check(all(bool(entry & 2) for entry in chain),
@@ -145,7 +145,7 @@ def xp_word(text: str) -> int:
 
 
 def walk_4k_only(root: int, va: int, read_word,
-                 physical_bits: int) -> tuple[int, list[int]]:
+                 physical_bits: int, *, allow_stack_2m: bool = False) -> tuple[int, list[int]]:
     """Walk one 48-bit VA; reject out-of-width physical fields at each level.
 
     Width comes from the checked CPU preflight. This is selected-field
@@ -169,6 +169,14 @@ def walk_4k_only(root: int, va: int, read_word,
         frame_field = value & FRAME_MASK
         check(frame_field >> physical_bits == 0,
               "reserved physical-address bits in present page-table entry")
+        if shift == 21 and value & (1 << 7) and allow_stack_2m:
+            size = 1 << 21
+            # Bit 12 is PAT, while bits 20:13 must be zero in a 2 MiB leaf.
+            check(frame_field & (size - 1) & ~(1 << 12) == 0,
+                  "reserved low physical-address bits in huge PTE")
+            physical = (frame_field & ~(size - 1)) + (va & (size - 1))
+            check(physical < PHYSICAL_RAM, "huge leaf outside observed QEMU RAM")
+            return physical, entries + [value]
         if shift > 12:
             check(value & (1 << 7) == 0, "unsupported large-page entry")
         entries.append(value)
@@ -493,7 +501,7 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                 root, loads[0]["vaddr"], read_word, physical_bits)
             print(f"PASS: paused {cpu} QEMU PT_LOAD page coverage matches Limine candidates")
             print(f"  MAXPHYADDR={physical_bits}; {mutation_checks} observed PTE mutations rejected (host-only)")
-            print(f"  inherited CR3=0x{current:016x}; 4 KiB leaves only")
+            print(f"  inherited CR3=0x{current:016x}; ELF leaves 4 KiB only; inherited stack leaves 4 KiB or 2 MiB")
             for result in results:
                 raw_rights = ", ".join(
                     f"RW-chain={rw},NX-bit-seen={nx}"
@@ -796,7 +804,30 @@ def self_test() -> None:
     large_page[0x3000 + indices[2] * 8] |= 1 << 7
     rejected(lambda: inspect_bsp_stack_samples(
         early_rsp, paused_rsp, root, large_page.__getitem__, 40),
-        "unsupported large-page entry")
+        "reserved low physical-address bits")
+
+    # A valid huge leaf may have PAT set and must not read a fourth-level table.
+    huge = {0x1800: 0x2003, 0x2000: 0x3003, 0x3000: 0x1083,
+            entry - direct: 0}
+    check(probe(words=huge) == (entry, start, 17), "wrong huge stack coverage")
+    check(inspect_bsp_stack_samples(entry - 32, entry, root, huge.__getitem__, 40)
+          == {"early": (entry - 40 - direct) & ~(PAGE - 1),
+              "paused": (entry - 8 - direct) & ~(PAGE - 1)}, "wrong huge RSP backing")
+    rejected(lambda: walk_4k_only(root, start, huge.__getitem__, 40),
+             "unsupported large-page entry")
+    for bit in range(13, 21):
+        rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | (1 << bit)}),
+                 "reserved low physical-address bits")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | (1 << 40)}),
+             "reserved physical-address bits")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | (1 << 21)}),
+             "HHDM candidate")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] & ~2}),
+             "supervisor writable")
+    rejected(lambda: probe(words={**huge, 0x2000: 0x83}),
+             "unsupported large-page entry")
+    rejected(lambda: probe(words={**huge, 0x1800: 0x2083}),
+             "unsupported large-page entry")
 
     # Out-of-width address bits must fail at every level *before* masking.
     assert test_mutated_captured_entries(root, va, cells.__getitem__, 40) == 4
