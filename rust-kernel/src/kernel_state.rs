@@ -13,7 +13,18 @@ pub struct KernelState<const N: usize> {
 #[repr(C, align(4096))]
 pub(crate) struct StatePage {
     first_frame: u64,
-    slot: core::cell::OnceCell<KernelState<16>>,
+    slot: StateSlot,
+}
+
+// An explicit zero tag keeps the empty slot in BSS. A nested Option can
+// encode None with a nonzero value in the reservation array. Both variants
+// must stay inline because the guest has no heap.
+#[cfg(any(test, feature = "transition-stack-smoke"))]
+#[repr(u8)]
+#[allow(clippy::large_enum_variant)]
+enum StateSlot {
+    Empty = 0,
+    Installed(KernelState<16>) = 1,
 }
 
 #[cfg(any(test, feature = "transition-stack-smoke"))]
@@ -27,7 +38,16 @@ impl StatePage {
     pub(crate) const fn new() -> Self {
         Self {
             first_frame: 0,
-            slot: core::cell::OnceCell::new(),
+            slot: StateSlot::Empty,
+        }
+    }
+
+    fn insert(&mut self, state: KernelState<16>) -> Option<KernelState<16>> {
+        if matches!(self.slot, StateSlot::Empty) {
+            self.slot = StateSlot::Installed(state);
+            None
+        } else {
+            Some(state)
         }
     }
 
@@ -42,10 +62,10 @@ impl StatePage {
             regions.first().copied(),
             regions.last().copied(),
         );
-        if regions.is_empty() || boot.start == 0 || self.slot.set(state).is_err() {
+        if regions.is_empty() || boot.start == 0 || self.insert(state).is_some() {
             return false;
         }
-        let Some(saved) = core::hint::black_box(&self.slot).get() else {
+        let StateSlot::Installed(saved) = core::hint::black_box(&self.slot) else {
             return false;
         };
         let map = saved.boot_regions();
@@ -106,7 +126,7 @@ mod tests {
             stack: [0xa5; 4 * 4096],
             page: StatePage::new(),
         });
-        assert!(probe.page.slot.get().is_none());
+        assert!(matches!(probe.page.slot, StateSlot::Empty));
 
         // Lend the producer exclusive access. It exits before the consumer
         // borrows the slot. No lock or shared mutable static is involved.
@@ -123,13 +143,15 @@ mod tests {
         let other = MIN_PHYSICAL_ADDRESS + 8 * PAGE_BYTES;
         assert!(!probe.page.install(fixture::<16>(other)));
         assert_eq!(probe.page.first_frame, MIN_PHYSICAL_ADDRESS);
-        let Err(rejected) = probe.page.slot.set(fixture::<16>(other)) else {
+        let Some(rejected) = probe.page.insert(fixture::<16>(other)) else {
             panic!("second initialization replaced the first state");
         };
         assert_eq!(rejected.reservation(0).unwrap().start, other);
         assert_eq!(rejected.reservation(1), None);
 
-        let state = probe.page.slot.get_mut().unwrap();
+        let StateSlot::Installed(state) = &mut probe.page.slot else {
+            panic!("first state was lost");
+        };
         assert_eq!(state.boot_regions()[0].base, MIN_PHYSICAL_ADDRESS);
         assert_eq!(state.reservation(0).unwrap().start, MIN_PHYSICAL_ADDRESS);
         assert_eq!(state.reservation(1).unwrap().owner, 7);
