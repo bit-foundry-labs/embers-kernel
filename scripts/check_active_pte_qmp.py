@@ -75,7 +75,7 @@ def register_rsp(text: str) -> int:
     return int(hits[0], 16)
 
 
-def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physical_bits):
+def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physical_bits, paths=None):
     """Cross-check the minimum Limine window at pause, under the inherited root."""
     def field(label):
         rows = [line for line in text.splitlines() if line.startswith(label)]
@@ -97,11 +97,15 @@ def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physica
     for rsp in (serial_bsp_rsp(text), paused_rsp):
         check(rsp % 8 == 0 and base + 8 <= rsp <= entry, "RSP outside minimum stack")
     pages = set()
+    if paths is not None:
+        paths.extend(struct.pack("<QQ", entry, offset))
     for va in segment_probe_points({"vaddr": base, "memsz": top - base}):
         physical, chain = walk_4k_only(root, va, read_word, physical_bits)
         check(physical == va - offset, "bootstrap frame differs from HHDM candidate")
         check(all(pte & 2 for pte in chain) and not all(pte & 4 for pte in chain),
               "bootstrap window requires supervisor writable mappings")
+        if paths is not None and physical // PAGE not in pages:
+            paths.extend(struct.pack("<4Q", *(pte & FRAME_MASK for pte in chain)))
         pages.add(physical // PAGE)
     check(read_word(entry - offset) == 0, "invalid Limine return slot")
     check(field("BOOTSTACK: kind-5 pages outside initial pool = ") == len(pages),
@@ -362,8 +366,9 @@ def pack_extent(index, segment, frames):
 CAPTURE = struct.Struct("<32s16sQQ")
 
 
-def verify_capture(checker, expected, rows, status, case):
-    result = subprocess.run([checker], input=expected + b"".join(rows),
+def verify_capture(checker, expected, rows, status, case, stack=None):
+    command = [checker] if stack is None else [checker, "--bootstrap"]
+    result = subprocess.run(command, input=expected + b"".join(rows) + (stack or b""),
                             capture_output=True, timeout=10, check=False)
     check(result.returncode == status,
           f"{case}: LOAD validator returned {result.returncode}, expected {status}: "
@@ -399,6 +404,43 @@ def check_capture_controls(checker, expected, rows, previous):
             verify_capture(checker, expected, mixed, 2, f"LOAD {i} previous boot")
 
 
+def check_stack_controls(checker, expected, rows, stack, previous):
+    """Only edit copies of host records. Preserve the original LOAD controls."""
+    verify_capture(checker, expected, rows, 0, "current stack", stack)
+    if previous is not None:
+        verify_capture(checker, expected, rows, 2, "previous stack", previous)
+    verify_capture(checker, expected, rows, 1, "short stack", stack[:-8])
+    verify_capture(checker, expected, rows, 1, "extra stack", stack + bytes(8))
+    def aliased_root(record):
+        return record[:CAPTURE.size - 8] + stack[-8:] + record[CAPTURE.size:]
+
+    altered = [aliased_root(row) for row in rows]
+    verify_capture(checker, aliased_root(expected), altered, 0, "matching root control")
+    verify_capture(checker, aliased_root(expected), altered, 3, "stack overlaps root",
+                   aliased_root(stack))
+    # Put the last stack frame in each table role on the first path.
+    start = CAPTURE.size + 16
+    for level in range(3):
+        changed = bytearray(stack)
+        pos = start + 8 * level
+        changed[pos:pos + 8] = stack[-8:]
+        verify_capture(checker, expected, rows, 3, "stack overlaps table", changed)
+    changed = bytearray(stack)
+    changed[-8:] = stack[start + 24:start + 32]
+    verify_capture(checker, expected, rows, 3, "duplicate stack leaf", changed)
+    # Mutate both sides of a LOAD comparison so equality alone cannot reject it.
+    for i, row in enumerate(rows):
+        end = CAPTURE.size + sum(len(r) - CAPTURE.size for r in rows[:i + 1])
+        spec = bytearray(expected)
+        spec[end - 8:end] = stack[-8:]
+        mixed = list(rows)
+        mixed[i] = row[:-8] + stack[-8:]
+        verify_capture(checker, spec, mixed, 0, "matching LOAD control")
+        verify_capture(checker, spec, mixed, 3, "stack overlaps LOAD", stack)
+    print("PASS: bootstrap frames disjoint from LOADs and sampled stack tables; "
+          "three LOAD and four table collisions rejected")
+
+
 def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
     check(cpu in ("qemu64", "max"), "unsupported QEMU CPU profile")
     image = elf.read_bytes()
@@ -420,11 +462,16 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
                        check=True, timeout=60)
         entry_point, = struct.unpack_from("<Q", image, 24)
         previous = None
+        previous_stack = None
         for _ in range(2):
             boot = uuid.uuid4()
-            expected, rows = capture_once(cpu, disk, loads, feature_stack, boot, digest,
+            expected, rows, stack = capture_once(cpu, disk, loads, feature_stack, boot, digest,
                                           hashlib.sha256(packaged).digest(), entry_point)
             check_capture_controls(checker, expected, rows, previous)
+            if feature_stack:
+                check(stack is not None, "missing bootstrap stack capture")
+                check_stack_controls(checker, expected, rows, stack, previous_stack)
+                previous_stack = stack
             previous = rows
         print(f"PASS: {cpu} inherited LOADs matched twice; whole and three single-LOAD replays rejected")
         print("  Each boot rejected 12 identity changes and three incorrect final frames")
@@ -509,10 +556,11 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                 for label, frame in stack_observed.items():
                     print(f"  {label} RSP-8..RSP-1 physical frame=0x{frame:016x}")
                 print("  Point samples ONLY: no stack extent, provenance, or lifetime proof")
+            paths = bytearray()
             if stack_base is not None:
                 entry, base, pages = inspect_entry_window(
                     text, entry_log.read_text(), register_rsp(registers), root, read_word,
-                    physical_bits)
+                    physical_bits, paths)
                 print(f"PASS: {cpu} bootstrap minimum window entry={entry:#x} base={base:#x} "
                       f"pages={pages} supervisor RW, HHDM and return slot matched, "
                       f"kind-5 pages outside initial pool={pages}")
@@ -536,7 +584,10 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                 expected += pack_extent(i, segment, range(first, last + PAGE, PAGE))
                 rows.append(identity + pack_extent(i, segment, result["frames"]))
             print(f"  ELF SHA256={digest.hex()} boot={boot} sample={sample:016x} root={root:#x}")
-            return expected, tuple(rows)
+            stack = None
+            if stack_base is not None:
+                stack = identity + paths
+            return expected, tuple(rows), stack
         finally:
             if monitor is not None:
                 monitor.close()
@@ -587,9 +638,9 @@ def self_test() -> None:
     for i in range(17):
         table[0x4800 + 8 * i] = (0x100000 + i * PAGE) | 3
 
-    def probe(log=report, rsp=entry, words=table, logged=(entry,)):
+    def probe(log=report, rsp=entry, words=table, logged=(entry,), paths=None):
         state = "\n".join(f"RSP={value:016x}" for value in logged)
-        return inspect_entry_window(log, state, rsp, root, words.__getitem__, 40)
+        return inspect_entry_window(log, state, rsp, root, words.__getitem__, 40, paths)
 
     def edited(**values):
         """Replace the named report fields, leaving every other line intact."""
@@ -600,7 +651,11 @@ def self_test() -> None:
             log = re.sub(re.escape(labels[name]) + "0x[0-9a-f]{16}", f"{labels[name]}0x{value:016x}", log)
         return log
 
-    check(probe() == (entry, start, 17), "wrong bootstrap coverage")
+    paths = bytearray()
+    check(probe(paths=paths) == (entry, start, 17), "wrong bootstrap coverage")
+    expected = struct.pack("<QQ", entry, direct) + b"".join(
+        struct.pack("<4Q", 0x2000, 0x3000, 0x4000, 0x100000 + i * PAGE) for i in range(17))
+    check(paths == expected, "wrong partial-page bootstrap path encoding")
     rejected(lambda: probe(report.split("\n", 1)[1]), "invalid or duplicated")
     rejected(lambda: probe(report.replace("0x0000000000000011", "0x0000000000000010")),
              "map count differs")
