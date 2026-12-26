@@ -66,13 +66,35 @@ pub fn validate_storage_range(base: u64, bytes: usize) -> Result<(), StackProbeE
 }
 
 #[cfg(feature = "transition-stack-smoke")]
-#[repr(align(4096))]
-struct AlignedStack([u8; STACK_BYTES]);
+#[repr(C, align(4096))]
+struct ProbeStorage {
+    stack: [u8; STACK_BYTES],
+    state_slot: [u8; PAGE_BYTES],
+}
 
-// Kernel-image BSS, not an allocation from the boot frame registry.
-// This experiment never switches the CPU stack into this storage.
+// Reserve a distinct page above the downward-growing stack. The slot is
+// untyped storage only. No KernelState is constructed or read here.
 #[cfg(feature = "transition-stack-smoke")]
-static mut TRANSITION_STACK: AlignedStack = AlignedStack([0; STACK_BYTES]);
+const _: () = {
+    use crate::kernel_state::KernelState;
+    use core::mem::{align_of, offset_of, size_of};
+
+    assert!(size_of::<KernelState<16>>() <= PAGE_BYTES);
+    assert!(align_of::<KernelState<16>>() <= PAGE_BYTES);
+    assert!(offset_of!(ProbeStorage, state_slot) == STACK_BYTES);
+    assert!(size_of::<ProbeStorage>() == STACK_BYTES + PAGE_BYTES);
+};
+
+// The host checks the symbol in the packaged ELF against the logged stack
+// address. This image reservation grants no frame allocation authority.
+#[cfg(feature = "transition-stack-smoke")]
+#[used]
+// SAFETY: This feature owns this unique symbol in the freestanding image.
+#[unsafe(no_mangle)]
+static mut EMBERS_M06_PROBE_STORAGE: ProbeStorage = ProbeStorage {
+    stack: [0; STACK_BYTES],
+    state_slot: [0; PAGE_BYTES],
+};
 
 /// Probe the first and last byte of each 4 KiB page, restoring original bytes.
 ///
@@ -86,7 +108,7 @@ pub unsafe fn probe_inherited_mappings() -> Result<u64, StackProbeError> {
     use core::ptr::{addr_of_mut, read_volatile, write_volatile};
     // SAFETY: This feature-only probe runs exclusively on the BSP, and only
     // forms a raw pointer to private BSS storage. It creates no Rust reference.
-    let storage = unsafe { addr_of_mut!(TRANSITION_STACK.0).cast::<u8>() };
+    let storage = unsafe { addr_of_mut!(EMBERS_M06_PROBE_STORAGE.stack).cast::<u8>() };
     validate_storage_range(storage as u64, STACK_BYTES)?;
 
     for page in 0..STACK_PAGES {
