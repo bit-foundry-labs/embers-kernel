@@ -298,13 +298,19 @@ def probe_symbol(symbols, feature):
     return int(address, 16)
 
 
-def inspect_state_slot(symbol, stack, rw, candidate, root, read_word, physical_bits):
+def inspect_state_slot(symbol, stack, rw, candidate, root, read_word, physical_bits, image):
     """Check the unused fifth page without reading or writing its contents."""
     check(symbol == stack, "probe symbol differs from logged stack")
     slot = stack + STACK_BYTES
     end = slot + PAGE
-    check(rw["vaddr"] + rw["filesz"] <= stack and end <= rw["vaddr"] + rw["memsz"],
-          "probe storage exceeds zero-fill range")
+    check(rw["vaddr"] <= stack and end <= rw["vaddr"] + rw["memsz"],
+          "probe storage exceeds RW segment")
+    # BSS can fall inside p_filesz when another section follows it. Check
+    # any file-backed prefix directly. The ELF loader zeroes the remainder.
+    relative = stack - rw["vaddr"]
+    count = max(0, min(end - stack, rw["filesz"] - relative))
+    start = rw["offset"] + relative
+    check(image[start:start + count] == bytes(count), "nonzero or truncated probe storage")
     expected = candidate[0] + slot - rw["vaddr"]
     check(expected % PAGE == 0 and expected + PAGE <= candidate[1],
           "invalid state slot physical candidate")
@@ -501,7 +507,7 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
             boot = uuid.uuid4()
             expected, rows, stack = capture_once(
                 cpu, disk, loads, feature_stack, boot, digest,
-                hashlib.sha256(packaged).digest(), entry_point, storage)
+                hashlib.sha256(packaged).digest(), entry_point, storage, packaged)
             check_capture_controls(checker, expected, rows, previous)
             if feature_stack:
                 check(stack is not None, "missing bootstrap stack capture")
@@ -513,7 +519,8 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
         print("  Partial evidence only. No replacement root or transition approval.")
 
 
-def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point, storage):
+def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point,
+                 storage, packaged):
     with tempfile.TemporaryDirectory(prefix="embers-pte-") as directory:
         location = Path(directory)
         serial = location / "serial.log"
@@ -606,7 +613,7 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                     for rw, nx in sorted(stack_rights)
                 )
                 frame = inspect_state_slot(storage, stack_base, loads[2], candidates[2],
-                                           root, read_word, physical_bits)
+                                           root, read_word, physical_bits, packaged)
                 print(f"PASS: {cpu} unused state slot frame={frame:#x} matches ELF BSS, "
                       "supervisor RW under inherited root")
                 print(f"PASS: feature-only stack 4 pages/8 endpoints mapped in {cpu}")
@@ -810,18 +817,25 @@ def self_test() -> None:
     rejected(lambda: probe_symbol("", True), "missing or ambiguous")
     rejected(lambda: probe_symbol(symbol + symbol, True), "missing or ambiguous")
     rejected(lambda: probe_symbol(symbol.replace(" 5000 ", " 4000 "), True), "unexpected probe")
-    rw = dict(feature_loads[2], filesz=PAGE, memsz=6 * PAGE)
+    rw = dict(feature_loads[2], offset=0, filesz=PAGE, memsz=6 * PAGE)
     cell = 0x4000 + indices[3] * 8 + 9 * 8
     slot_cells = {**feature_leaves, cell: 0x0FF4D003}
 
-    def slot_check(words=slot_cells, address=stack_start, segment=rw):
+    def slot_check(words=slot_cells, address=stack_start, segment=rw, image=b''):
         return inspect_state_slot(address, stack_start, segment, (0x0FF48000, 0x0FF4E000),
-                                  root, words.__getitem__, 40)
+                                  root, words.__getitem__, 40, image)
 
     assert slot_check() == 0x0FF4D000
     rejected(lambda: slot_check(address=stack_start + PAGE), "probe symbol differs")
-    rejected(lambda: slot_check(segment=dict(rw, memsz=6 * PAGE - 1)), "zero-fill range")
-    rejected(lambda: slot_check(segment=dict(rw, filesz=PAGE + 1)), "zero-fill range")
+    rejected(lambda: slot_check(segment=dict(rw, memsz=6 * PAGE - 1)), "exceeds RW segment")
+    full = dict(rw, filesz=6 * PAGE)
+    assert slot_check(segment=full, image=bytes(6 * PAGE)) == 0x0FF4D000
+    rejected(lambda: slot_check(segment=full, image=bytes(6 * PAGE - 1)), "truncated probe")
+    dirty = bytes(6 * PAGE - 1) + bytes([1])
+    rejected(lambda: slot_check(segment=full, image=dirty), "nonzero")
+    partial = dict(rw, filesz=PAGE + 1)
+    assert slot_check(segment=partial, image=bytes(PAGE + 1)) == 0x0FF4D000
+    rejected(lambda: slot_check(segment=partial, image=bytes(PAGE) + bytes([1])), "nonzero")
     rejected(lambda: slot_check({**slot_cells, cell: 0x0FF4C003}), "state slot backing")
     rejected(lambda: slot_check({**slot_cells, cell: 0}), "nonpresent page")
     rejected(lambda: slot_check({**slot_cells, cell: 0x0FF4D001}), "state slot requires")
