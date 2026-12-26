@@ -83,8 +83,16 @@ fn exhaustive_three_job_oracle_including_truncated_horizons() {
 #[test]
 fn oracle_covers_idle_arrivals_and_exact_completion_boundary() {
     let jobs = [
-        Job { id: 9, arrival: 5, work: 2 },
-        Job { id: 4, arrival: 5, work: 1 },
+        Job {
+            id: 9,
+            arrival: 5,
+            work: 2,
+        },
+        Job {
+            id: 4,
+            arrival: 5,
+            work: 1,
+        },
     ];
     for policy in [Policy::RoundRobin, Policy::FirstComeFirstServed] {
         for horizon in 0..=10 {
