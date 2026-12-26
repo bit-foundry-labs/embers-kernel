@@ -4,6 +4,8 @@
 //! can rank eligible routes but cannot change either input. Epochs do not
 //! wrap here. The final comparison and publication are one host operation.
 
+mod adaptive;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Grant {
     epoch: u8,
@@ -121,6 +123,7 @@ fn main() {
     println!("PASS: {histories} two-failure histories, {fallback} fallbacks, {same_route} same-route renewals");
     compare_budgets();
     hidden_contention();
+    adaptive::run();
 }
 
 #[derive(Clone, Copy)]
