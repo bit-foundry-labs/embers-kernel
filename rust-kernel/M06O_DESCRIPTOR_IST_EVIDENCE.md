@@ -10,7 +10,7 @@ Only this opt-in feature reports the start and length of the four live objects: 
 
 ## Host mapping checks
 
-`scripts/check_descriptor_qmp.py` validates exactly one complete, noncontradictory descriptor report. It rejects unexpected selectors, noncanonical or overflowing addresses, sizes that differ from the compiled layout, and any extent outside the matching ELF's RW PT_LOAD segment.
+`scripts/check_descriptor_qmp.py` validates exactly one complete, noncontradictory descriptor report. It rejects unexpected selectors, noncanonical or overflowing addresses, sizes that differ from the compiled layout, and any extent outside the matching ELF's RW PT_LOAD segment. In the paused CPU, CS, DS, ES and SS must hold the installed selectors, and FS and GS must be null.
 
 The four reported byte ranges must be disjoint. Adjacent ranges and distinct objects on a shared page are allowed. The self-test checks all six pairs, one-byte overlaps, exact adjacency and a missing final page for each range. These checks cannot detect aliases outside this inventory.
 
