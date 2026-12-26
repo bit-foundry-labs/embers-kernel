@@ -1,5 +1,5 @@
-//! Independent small-state reference oracle for dispatch/completion semantics.
-//! Uses a plain indexed ready list, not the production VecDeque or its metrics.
+//! Bounded differential tests for dispatch/completion semantics.
+//! Completion checks use an indexed list. Dispatch checks rank by readiness.
 use scheduler_baseline::{simulate, Completion, Error, Job, Policy};
 
 fn reference(jobs: &[Job], horizon: u32, policy: Policy) -> Result<Vec<Completion>, Error> {
@@ -103,4 +103,61 @@ fn oracle_covers_idle_arrivals_and_exact_completion_boundary() {
             );
         }
     }
+}
+
+// Order by the time a job became ready, without constructing a queue.
+// Tick t arrivals precede the requeue at the end of t, which precedes
+// arrivals at t+1. Input position breaks ties, never the job ID.
+fn ranked_dispatches(jobs: [Job; 3], hints: &[Option<u32>]) -> Vec<(u32, u32)> {
+    let mut ready_at = jobs.map(|job| 2 * job.arrival);
+    let mut left = jobs.map(|job| job.work);
+    let mut trace = Vec::new();
+    for tick in 0..12 {
+        let hint = hints.get(tick as usize).copied().flatten();
+        let winner = (0..3)
+            .filter(|&i| jobs[i].arrival <= tick && left[i] > 0)
+            .min_by_key(|&i| (hint != Some(jobs[i].id), ready_at[i], i));
+        if let Some(i) = winner {
+            trace.push((tick, jobs[i].id));
+            left[i] -= 1;
+            ready_at[i] = 2 * tick + 1;
+        }
+    }
+    trace
+}
+
+#[test]
+fn budgeted_dispatch_matches_ready_time_ranking() {
+    use scheduler_baseline::budget::{observe_budgeted, BudgetJob};
+
+    let choices = [None, Some(9), Some(4), Some(7)];
+    let mut count = 0;
+    for workload in 0..729 {
+        let mut code = workload;
+        let jobs = [9, 4, 7].map(|id| {
+            let case = code % 9;
+            code /= 9;
+            Job {
+                id,
+                arrival: case / 3,
+                work: case % 3 + 1,
+            }
+        });
+        let funded = jobs.map(|job| BudgetJob {
+            job,
+            budget: job.work,
+        });
+        for pattern in 0usize..64 {
+            let hints = [0, 2, 4].map(|shift| choices[(pattern >> shift) & 3]);
+            let actual = observe_budgeted(&funded, &hints, 12, None).unwrap();
+            assert!(actual.complete);
+            assert_eq!(
+                actual.report.dispatches,
+                ranked_dispatches(jobs, &hints),
+                "jobs={jobs:?} hints={hints:?}"
+            );
+            count += 1;
+        }
+    }
+    assert_eq!(count, 46_656);
 }

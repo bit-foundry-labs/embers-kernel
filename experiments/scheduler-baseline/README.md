@@ -58,7 +58,19 @@ The test `staggered_arrivals_and_adversarial_hints_stay_within_candidate_wait` c
 
 The `wait_accounting_matches_independent_tick_recount` test checks the observation metrics with a separate tick-by-tick recount across 112,500 finite runs. It varies three workloads, four horizons, unlimited and two limited policies, and every five-tick pattern of five hint choices. The recount uses the simulator's own dispatch and terminal events as input: it can reveal wait-accounting discrepancies, but does not independently validate that those scheduling events are correct or prove the waiting threshold.
 
+### Bounded completion and dispatch comparisons
 
-### Independent dispatch oracle (proposed validation)
+`tests/dispatch_oracle.rs` compares ordered completions and the horizon error
+on 729 three-job workloads, two policies and 13 horizons (18,954 cases).
+The indexed-list reference shares the simulator's tick ordering. Both can
+agree on an incorrect rule. A separate fixture covers late arrivals.
 
-`tests/dispatch_oracle.rs` independently reconstructs one-CPU queue dispatch and completion with an indexed `Vec` instead of the production `VecDeque`. It enumerates all 729 ordered three-job workloads with arrivals 0–2 and work 1–3, both FCFS and RR policies, and horizons 0–12: **18,954 result comparisons**, including incomplete horizons. A separate late-arrival fixture exercises idle ticks and exact completion boundaries. The oracle compares ordered completion IDs, first-run times, finish times, response and turnaround, and errors. This is a bounded differential test, not an independent proof of scheduling correctness, a kernel runtime test, or a fairness/performance benchmark. Run `cargo test --offline --manifest-path experiments/scheduler-baseline/Cargo.toml --test dispatch_oracle` and the complete suite at the exact PR head.
+For `observe_budgeted`, the reference ranks eligible jobs by valid hint,
+readiness time and input position. It uses no queue. IDs 9, 4, 7 make
+input order different from ID order. Each workload runs with all 64
+three-tick hint patterns drawn from those IDs and no hint. After tick two
+the scheduler falls back to the queue. Compare every dispatch in 46,656
+runs. All jobs have full funding, no suggestion limit and a 12-tick
+horizon. This comparison does not cover partial budgets or forced fallback.
+
+Run `cargo test --offline --manifest-path experiments/scheduler-baseline/Cargo.toml --test dispatch_oracle`.
