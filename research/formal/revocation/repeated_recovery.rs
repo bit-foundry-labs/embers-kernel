@@ -119,4 +119,93 @@ fn main() {
     assert_eq!((histories, fallback), (576, 864));
     assert!(same_route > 0);
     println!("PASS: {histories} two-failure histories, {fallback} fallbacks, {same_route} same-route renewals");
+    compare_budgets();
+}
+
+#[derive(Clone, Copy)]
+enum Policy {
+    First,
+    LocalMinimum,
+    Cheapest,
+    HighestIndex,
+    Costliest,
+    Stale,
+    PaidMinimum,
+}
+
+#[derive(Clone, Copy)]
+struct Scenario {
+    eligible: u8,
+    cost: [u8; 3],
+}
+
+// A shared four-unit allowance spans two failures. The cost of the first
+// recovery never exceeds four. An unfunded second choice stays quarantined.
+// There is no retry, replenishment or charge for the common verifier.
+fn completes(history: [Scenario; 2], policy: Policy) -> bool {
+    use Policy::*;
+    let mut service = Service::default();
+    let mut remaining = 4u8;
+    for step in history {
+        service.fail();
+        let epoch = service.epoch;
+        let proof = Evidence { epoch, eligible: step.eligible };
+        let routes = (0u8..3).filter(|&r| step.eligible & (1 << r) != 0);
+        let cost = |r: &u8| step.cost[usize::from(*r)];
+        let cheapest = routes.clone().min_by_key(cost).unwrap();
+        let hint = match policy {
+            First | LocalMinimum => None,
+            Cheapest | PaidMinimum => Some(Hint { epoch, route: cheapest }),
+            HighestIndex => Some(Hint { epoch, route: routes.clone().max().unwrap() }),
+            Costliest => Some(Hint { epoch, route: routes.max_by_key(cost).unwrap() }),
+            Stale => Some(Hint { epoch: epoch - 1, route: cheapest }),
+        };
+        let route = match policy {
+            LocalMinimum => cheapest,
+            _ => choose(proof, hint).unwrap(),
+        };
+        let charge = cost(&route) + u8::from(matches!(policy, PaidMinimum));
+        let Some(balance) = remaining.checked_sub(charge) else {
+            assert_eq!(epoch, 2);
+            assert_eq!(service.active, None);
+            return false;
+        };
+        remaining = balance;
+        assert!(service.publish(proof, Some(Grant { epoch, route })));
+    }
+    true
+}
+
+fn compare_budgets() {
+    use Policy::*;
+    let mut scenarios = Vec::new();
+    for eligible in 1..7 {
+        for cost in [
+            [1, 2, 3], [1, 3, 2], [2, 1, 3],
+            [2, 3, 1], [3, 1, 2], [3, 2, 1],
+        ] {
+            scenarios.push(Scenario { eligible, cost });
+        }
+    }
+    // The four cells count neither, alternative only, first only and both.
+    for (name, policy, expected) in [
+        ("local minimum", LocalMinimum, [180, 252, 0, 864]),
+        ("cheapest hint", Cheapest, [180, 252, 0, 864]),
+        ("highest index", HighestIndex, [198, 234, 234, 630]),
+        ("costliest hint", Costliest, [432, 0, 324, 540]),
+        ("stale hint", Stale, [432, 0, 0, 864]),
+        ("paid minimum", PaidMinimum, [405, 27, 567, 297]),
+    ] {
+        let mut cells = [0usize; 4];
+        for &a in &scenarios {
+            for &b in &scenarios {
+                let history = [a, b];
+                let baseline = completes(history, First);
+                let alternative = completes(history, policy);
+                cells[2 * usize::from(baseline) + usize::from(alternative)] += 1;
+            }
+        }
+        assert_eq!(cells, expected, "{name}");
+        println!("{name}: {cells:?} (neither, alternative only, first only, both)");
+    }
 }
