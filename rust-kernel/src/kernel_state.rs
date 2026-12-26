@@ -52,6 +52,19 @@ impl StatePage {
         }
     }
 
+    #[cfg(any(test, feature = "stack-handoff-smoke"))]
+    pub(crate) fn matches_boot(&self, first: u64, count: usize) -> bool {
+        let StateSlot::Installed(state) = &self.slot else {
+            return false;
+        };
+        self.first_frame == first
+            && count != 0
+            && state.boot_regions().len() == count
+            && state
+                .reservation(0)
+                .is_some_and(|r| r.start == first && r.pages == 2 && r.owner == 1)
+    }
+
     // Any failure after insertion is terminal. Never reset or reissue the pool.
     pub(crate) fn install(&mut self, state: KernelState<16>) -> bool {
         let Some(boot) = state.reservation(0) else {
@@ -129,6 +142,8 @@ mod tests {
         });
         assert!(matches!(probe.page.slot, StateSlot::Empty));
 
+        assert!(!probe.page.matches_boot(MIN_PHYSICAL_ADDRESS, 2));
+
         // Lend the producer exclusive access. It exits before the consumer
         // borrows the slot. No lock or shared mutable static is involved.
         std::thread::scope(|scope| {
@@ -141,6 +156,9 @@ mod tests {
         });
 
         assert_eq!(probe.page.first_frame, MIN_PHYSICAL_ADDRESS);
+        assert!(probe.page.matches_boot(MIN_PHYSICAL_ADDRESS, 2));
+        assert!(!probe.page.matches_boot(MIN_PHYSICAL_ADDRESS, 1));
+        assert!(!probe.page.matches_boot(MIN_PHYSICAL_ADDRESS + PAGE_BYTES, 2));
         let other = MIN_PHYSICAL_ADDRESS + 8 * PAGE_BYTES;
         assert!(!probe.page.install(fixture::<16>(other)));
         assert_eq!(probe.page.first_frame, MIN_PHYSICAL_ADDRESS);

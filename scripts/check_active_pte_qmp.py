@@ -75,7 +75,7 @@ def register_rsp(text: str) -> int:
     return int(hits[0], 16)
 
 
-def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physical_bits, paths=None):
+def inspect_entry_window(text, entry_state, old_rsp, root, read_word, physical_bits, paths=None):
     """Cross-check the minimum Limine window at pause, under the inherited root."""
     def field(label):
         rows = [line for line in text.splitlines() if line.startswith(label)]
@@ -94,7 +94,7 @@ def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physica
           and canonical_48(base) and canonical_48(top - 1), "invalid entry window")
     check(offset >= 0xffff800000000000 and offset % PAGE == 0
           and offset <= base and top - offset <= PHYSICAL_RAM, "invalid stack HHDM span")
-    for rsp in (serial_bsp_rsp(text), paused_rsp):
+    for rsp in (serial_bsp_rsp(text), old_rsp):
         check(rsp % 8 == 0 and base + 8 <= rsp <= entry, "RSP outside minimum stack")
     pages = set()
     if paths is not None:
@@ -301,6 +301,22 @@ def probe_symbol(symbols, feature):
 STATE_READY = "BOOTSTATE: fifth page initialized and checked"
 
 
+def check_handoff(text, stack, paused):
+    lines = text.splitlines()
+    record = [line for line in lines if line.startswith("HANDOFF:")]
+    check(len(record) == 3 and record[-1] == "HANDOFF: boot reservation and region count retained"
+          and lines.count(STATE_READY) == lines.count(READY) == 1
+          and lines.index(STATE_READY) < lines.index(record[0]) < lines.index(record[-1])
+          < lines.index(READY), "invalid handoff sequence")
+    old = re.fullmatch(r"HANDOFF: old RSP = 0x([0-9a-f]{16})", record[0])
+    new = re.fullmatch(r"HANDOFF: entry RSP = 0x([0-9a-f]{16})", record[1])
+    check(old and new, "invalid handoff fields")
+    entry = int(new[1], 16)
+    check(entry == stack + STACK_BYTES - 8 and entry % 16 == 8, "wrong handoff entry RSP")
+    check(stack + 8 <= paused <= entry and paused % 8 == 0, "paused RSP outside new stack")
+    return int(old[1], 16)
+
+
 def check_state_receipt(serial, frame, read_word):
     lines = serial.splitlines()
     claims = [line for line in lines if line.startswith("MEMORY: frame claim 1 = ")]
@@ -496,7 +512,8 @@ def check_stack_controls(checker, expected, rows, stack, previous):
           "three LOAD and four table collisions rejected")
 
 
-def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
+def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False,
+        handoff: bool = False) -> None:
     check(cpu in ("qemu64", "max"), "unsupported QEMU CPU profile")
     image = elf.read_bytes()
     loads = parse_loads(image)
@@ -525,7 +542,7 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
             boot = uuid.uuid4()
             expected, rows, stack = capture_once(
                 cpu, disk, loads, feature_stack, boot, digest,
-                hashlib.sha256(packaged).digest(), entry_point, storage, packaged)
+                hashlib.sha256(packaged).digest(), entry_point, storage, packaged, handoff)
             check_capture_controls(checker, expected, rows, previous)
             if feature_stack:
                 check(stack is not None, "missing bootstrap stack capture")
@@ -538,7 +555,7 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
 
 
 def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point,
-                 storage, packaged):
+                 storage, packaged, handoff):
     with tempfile.TemporaryDirectory(prefix="embers-pte-") as directory:
         location = Path(directory)
         serial = location / "serial.log"
@@ -571,6 +588,8 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
             physical_bits = validate_paging_snapshot(text)
             candidates = derive_candidates(loads, text)
             stack_base = feature_stack_base(text, loads) if feature_stack else None
+            if not handoff:
+                check("HANDOFF:" not in text, "unexpected stack switch")
             if not feature_stack:
                 check(STACK_BASE_LINE.search(text) is None and "BOOTSTACK:" not in text
                       and "BOOTSTATE:" not in text,
@@ -619,8 +638,10 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                 print("  Point samples ONLY: no stack extent, provenance, or lifetime proof")
             paths = bytearray()
             if stack_base is not None:
+                paused = register_rsp(registers)
+                old = check_handoff(text, stack_base, paused) if handoff else paused
                 entry, base, pages = inspect_entry_window(
-                    text, entry_log.read_text(), register_rsp(registers), root, read_word,
+                    text, entry_log.read_text(), old, root, read_word,
                     physical_bits, paths)
                 print(f"PASS: {cpu} bootstrap minimum window entry={entry:#x} base={base:#x} "
                       f"pages={pages} supervisor RW, HHDM and return slot matched, "
@@ -634,6 +655,10 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                 frame = inspect_state_slot(storage, stack_base, loads[2], candidates[2],
                                            root, read_word, physical_bits, packaged)
                 check_state_receipt(text, frame, read_word)
+                if handoff:
+                    check(read_word(frame - 8) == 0, "new stack return slot changed")
+                    print(f"PASS: {cpu} handoff old={old:#x} paused={paused:#x} "
+                          f"stack={stack_base:#x} state retained under CR3={current:#x}")
                 print(f"PASS: {cpu} state tag and receipt verified, slot frame={frame:#x} matches ELF BSS, "
                       "supervisor RW under inherited root")
                 print(f"PASS: feature-only stack 4 pages/8 endpoints mapped in {cpu}")
@@ -846,6 +871,16 @@ def self_test() -> None:
                                   root, words.__getitem__, 40, image)
 
     assert slot_check() == 0x0FF4D000
+    landed = stack_start + STACK_BYTES - 8
+    handoff_log = (STATE_READY + f"\nHANDOFF: old RSP = 0x{entry:016x}\n"
+                   f"HANDOFF: entry RSP = 0x{landed:016x}\n"
+                   "HANDOFF: boot reservation and region count retained\n" + READY)
+    assert check_handoff(handoff_log, stack_start, landed - 32) == entry
+    for bad in (entry, stack_start, landed + 8, landed - 1):
+        rejected(lambda: check_handoff(handoff_log, stack_start, bad), "paused RSP outside")
+    rejected(lambda: check_handoff(handoff_log, stack_start + 16, landed), "wrong handoff")
+    rejected(lambda: check_handoff(handoff_log + "\n" + READY, stack_start, landed),
+             "invalid handoff sequence")
     claim = "MEMORY: frame claim 1 = 0x0000000000100000"
     receipt = {0x0FF4D000: 0x100000, 0x0FF4D008: 0xAB01}
     report = claim + "\n" + STATE_READY
@@ -983,6 +1018,7 @@ def self_test() -> None:
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--self-test", action="store_true")
+    args.add_argument("--handoff", action="store_true")
     args.add_argument("--feature-stack", action="store_true",
                       help="inspect separately built transition-stack feature ELF")
     args.add_argument("--cpu", choices=("qemu64", "max"))
@@ -992,12 +1028,13 @@ if __name__ == "__main__":
     try:
         if parsed.self_test:
             check(parsed.cpu is None and parsed.iso is None and parsed.elf is None
-                  and not parsed.feature_stack,
+                  and not parsed.feature_stack and not parsed.handoff,
                   "self-test takes no QEMU arguments")
             self_test()
         else:
             check(parsed.cpu and parsed.iso and parsed.elf,
                   "live mode needs --cpu, --iso and --elf")
-            run(parsed.cpu, parsed.iso, parsed.elf, parsed.feature_stack)
+            run(parsed.cpu, parsed.iso, parsed.elf, parsed.feature_stack or parsed.handoff,
+                parsed.handoff)
     except (OSError, ValueError, KeyError, TimeoutError) as error:
         raise SystemExit(f"FAIL: {error}") from error

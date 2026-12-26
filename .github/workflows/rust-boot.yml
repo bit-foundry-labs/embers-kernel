@@ -166,6 +166,17 @@ jobs:
             --iso build/embers-rust.iso \
             --elf rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel \
             --feature-stack
+      - name: Check opt-in one-way stack handoff with the original CR3
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd rust-kernel && cargo clippy --release --offline --features stack-handoff-smoke -- -D warnings)
+          make rust-iso RUST_FEATURES="--features stack-handoff-smoke"
+          python3 scripts/check_active_pte_qmp.py \
+            --cpu "${{ matrix.cpu_model }}" \
+            --iso build/embers-rust.iso \
+            --elf rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel \
+            --handoff
       - name: Inspect installed descriptor and IST1 mappings in QEMU
         shell: bash
         run: |

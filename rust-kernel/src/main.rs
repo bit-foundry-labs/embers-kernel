@@ -277,10 +277,16 @@ pub extern "C" fn kernel_entry(#[cfg(feature = "transition-stack-smoke")] entry_
     #[cfg(not(feature = "transition-stack-smoke"))]
     let (frames, boot_map) = check_boot_memory();
     let state = kernel_state::KernelState::new(frames, boot_map);
+    #[cfg(feature = "stack-handoff-smoke")]
+    run_kernel(state, stack_base);
+    #[cfg(not(feature = "stack-handoff-smoke"))]
     run_kernel(state)
 }
 
-fn run_kernel(state: kernel_state::KernelState<16>) -> ! {
+fn run_kernel(
+    state: kernel_state::KernelState<16>,
+    #[cfg(feature = "stack-handoff-smoke")] old_base: u64,
+) -> ! {
     // Preserve a kernel-owned copy of the Limine classifications past
     // check_boot_memory(). These entries are metadata, not access tokens.
     if state.boot_regions().is_empty() {
@@ -340,6 +346,12 @@ fn run_kernel(state: kernel_state::KernelState<16>) -> ! {
         serial_write_hex(base);
         serial_write("\n");
         serial_write("STACK: four aligned BSS pages writable under inherited mappings\n");
+        #[cfg(feature = "stack-handoff-smoke")]
+        let count = state.boot_regions().len();
+        #[cfg(feature = "stack-handoff-smoke")]
+        let Some(boot) = state.reservation(0) else {
+            halt_forever();
+        };
         // SAFETY: Only this BSP reaches the probe, interrupts are disabled,
         // and no exception handler uses the private fifth page.
         if !unsafe { transition_stack::install_state(state) } {
@@ -347,6 +359,18 @@ fn run_kernel(state: kernel_state::KernelState<16>) -> ! {
             halt_forever();
         }
         serial_write("BOOTSTATE: fifth page initialized and checked\n");
+        #[cfg(feature = "stack-handoff-smoke")]
+        {
+            let slot = transition_stack::slot_address();
+            let Some(top) = transition_stack::handoff_top(base, slot, old_base) else {
+                serial_write("ERROR: invalid stack handoff range\n");
+                halt_forever();
+            };
+            // SAFETY: The single BSP owns the probed BSS stack, interrupts
+            // remain disabled, and only integer observations cross the jump.
+            // The inherited mappings and old stack remain reserved throughout.
+            unsafe { switch_stack(top, boot.start, count) }
+        }
     }
 
     #[cfg(feature = "fault-ud")]
@@ -399,12 +423,50 @@ fn run_kernel(state: kernel_state::KernelState<16>) -> ! {
     }
 
     #[cfg(not(any(
+        feature = "stack-handoff-smoke",
         feature = "fault-ud",
         feature = "fault-pf",
         feature = "fault-df",
         feature = "fault-ro-write",
         feature = "fault-nx-exec"
     )))]
+    serial_write("READY: Embers Rust no_std entry reached.\n");
+    #[cfg(not(feature = "stack-handoff-smoke"))]
+    halt_forever()
+}
+
+// SAFETY: One-way SysV transfer. RDI is the aligned exclusive top. Keep
+// RSI/RDX as scalars, save the old RSP in RCX and sever the frame chain.
+// A dummy return slot gives the diverging Rust entry RSP % 16 == 8.
+#[cfg(feature = "stack-handoff-smoke")]
+#[unsafe(naked)]
+unsafe extern "sysv64" fn switch_stack(_top: u64, _first: u64, _count: usize) -> ! {
+    core::arch::naked_asm!(
+        "mov rcx, rsp",
+        "mov rsp, rdi",
+        "xor ebp, ebp",
+        "push 0",
+        "mov rdi, rsp",
+        "jmp {}",
+        sym on_new_stack,
+    );
+}
+
+#[cfg(feature = "stack-handoff-smoke")]
+extern "sysv64" fn on_new_stack(entry: u64, first: u64, count: usize, old: u64) -> ! {
+    // SAFETY: Installation finished before the jump. The state page
+    // immediately above the stack stays mapped and immutable on this BSP.
+    let retained = unsafe { transition_stack::retained(first, count) };
+    let at_top = entry.checked_add(8) == Some(transition_stack::slot_address());
+    if !at_top || entry % 16 != 8 || !retained {
+        serial_write("ERROR: stack handoff or retained state mismatch\n");
+        halt_forever();
+    }
+    serial_write("HANDOFF: old RSP = ");
+    serial_write_hex(old);
+    serial_write("\nHANDOFF: entry RSP = ");
+    serial_write_hex(entry);
+    serial_write("\nHANDOFF: boot reservation and region count retained\n");
     serial_write("READY: Embers Rust no_std entry reached.\n");
     halt_forever()
 }

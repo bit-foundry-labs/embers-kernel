@@ -1,4 +1,4 @@
-//! Experimental stack storage, not an active RSP or hardware isolation proof.
+//! Only stack-handoff-smoke activates this stack under inherited mappings.
 //! The feature-only QEMU probe touches kernel BSS under Limine's mappings.
 
 pub const PAGE_BYTES: usize = 4096;
@@ -72,8 +72,8 @@ struct ProbeStorage {
     state_slot: crate::kernel_state::StatePage,
 }
 
-// Reserve a distinct page above the downward-growing stack. Only this
-// feature can install the state, without activating the adjacent stack.
+// Reserve a distinct page above the downward-growing stack. The base
+// probe installs state without activating the adjacent stack.
 #[cfg(feature = "transition-stack-smoke")]
 const _: () = {
     use crate::kernel_state::KernelState;
@@ -144,6 +144,38 @@ pub unsafe fn probe_inherited_mappings() -> Result<u64, StackProbeError> {
     Ok(storage as u64)
 }
 
+// Check virtual separation before the one-way move. This cannot prove
+// physical disjointness. The opt-in test trusts Limine until QEMU inspection.
+#[cfg(any(test, feature = "stack-handoff-smoke"))]
+pub fn handoff_top(base: u64, slot: u64, old_base: u64) -> Option<u64> {
+    validate_storage_range(base, STACK_BYTES).ok()?;
+    let top = base.checked_add(STACK_BYTES as u64)?;
+    let end = top.checked_add(PAGE_BYTES as u64)?;
+    let old_end = old_base.checked_add(65536)?;
+    if slot != top || !is_canonical_48(end - 1) || (base < old_end && old_base < end) {
+        return None;
+    }
+    Some(top)
+}
+
+#[cfg(feature = "stack-handoff-smoke")]
+pub fn slot_address() -> u64 {
+    // SAFETY: Only form a raw pointer to the statically allocated field.
+    unsafe { core::ptr::addr_of!(EMBERS_M06_PROBE_STORAGE.state_slot) as u64 }
+}
+
+/// # Safety
+/// Only the BSP may call this after installation. The page must remain
+/// mapped and there must be no concurrent access or subsequent mutation.
+#[cfg(feature = "stack-handoff-smoke")]
+pub unsafe fn retained(first: u64, count: usize) -> bool {
+    // SAFETY: The caller excludes mutation. Borrow only the state page,
+    // never the adjacent bytes now in use by the CPU stack.
+    let page = unsafe { core::ptr::addr_of!(EMBERS_M06_PROBE_STORAGE.state_slot) };
+    // SAFETY: This pointer addresses the initialized, aligned field above.
+    unsafe { (&*core::hint::black_box(page)).matches_boot(first, count) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +200,19 @@ mod tests {
         ] {
             assert_eq!(minimum_stack_base(bad, bad), None);
         }
+    }
+
+    #[test]
+    fn handoff_requires_a_distinct_stack_and_exact_state_boundary() {
+        let base = 0x200000;
+        let top = base + STACK_BYTES as u64;
+        assert_eq!(handoff_top(base, top, base - 65536), Some(top));
+        assert_eq!(handoff_top(base, top, top + 4096), Some(top));
+        assert_eq!(handoff_top(base, top, base - 65536 + 16), None);
+        assert_eq!(handoff_top(base, top, top), None);
+        assert_eq!(handoff_top(base, top + 8, 0x100000), None);
+        assert_eq!(handoff_top(base + 8, top + 8, 0x100000), None);
+        assert_eq!(handoff_top(base, top, u64::MAX), None);
     }
 
     #[test]
