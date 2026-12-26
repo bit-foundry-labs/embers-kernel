@@ -70,3 +70,41 @@ for fault in localOnly cancelIsDrain skipCopy staleAck; do
 done
 expect_section_trace none NoPartialWitness partial
 expect_section_trace none NoSharedWitness shared
+
+# Compare a still-busy B with an independently releasable A. The config
+# checks one temporal property. TLC 1.7.4 distinguishes exits 12 and 13.
+check_progress() {
+  local policy="$1" edits="$2" spec="$3" expected="$4" status=0 marker
+  local base=".check-logs/progress-$policy-$edits-$spec"
+  sed -e "s/^CONSTANT Policy = \"checked\"$/CONSTANT Policy = \"$policy\"/" \
+      -e "s/^CONSTANT MaxEdits = 2$/CONSTANT MaxEdits = $edits/" \
+      -e "s/^SPECIFICATION Spec$/SPECIFICATION $spec/" \
+      ReleaseProgress.cfg > "$base.cfg"
+  grep -Fxq "CONSTANT Policy = \"$policy\"" "$base.cfg"
+  grep -Fxq "CONSTANT MaxEdits = $edits" "$base.cfg"
+  grep -Fxq "SPECIFICATION $spec" "$base.cfg"
+  grep -Fxq 'PROPERTY IndependentProgress' "$base.cfg"
+  java -Xmx512m -jar "$JAR" -workers 1 -config "$base.cfg" ReleaseProgress.tla \
+    > "$base.log" 2>&1 || status=$?
+  case "$expected" in
+    0) marker='Model checking completed. No error has been found.' ;;
+    12) marker='Error: Invariant NoOldEffect is violated.' ;;
+    13) marker='Error: Temporal properties were violated.' ;;
+    *) return 1 ;;
+  esac
+  if [[ "$status" != "$expected" ]] || ! grep -Fxq "$marker" "$base.log"; then
+    echo "Unexpected TLC result for $base (exit $status, expected $expected)" >&2
+    cat "$base.log" >&2
+    exit 1
+  fi
+  echo "PASS: $policy edits=$edits $spec (expected TLC exit $expected)"
+}
+
+check_progress checked 2 Spec 0
+check_progress cached 0 Spec 0
+check_progress cached 1 Spec 12
+check_progress oneBit 1 Spec 0
+check_progress oneBit 2 Spec 12
+check_progress noFence 1 Spec 12
+check_progress whole 2 Spec 13
+check_progress checked 2 WithoutObservationFairness 13
