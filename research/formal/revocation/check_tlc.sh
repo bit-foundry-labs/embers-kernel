@@ -117,3 +117,13 @@ check_progress oneBit 2 Spec 12
 check_progress noFence 1 Spec 12
 check_progress whole 2 Spec 13
 check_progress checked 2 WithoutObservationFairness 13
+
+# Compare one host Rust decision per reachable state against TLC's edges.
+graph="$metadata_root/checked"
+run_tlc -workers 1 -dump dot "$graph" -config ReleaseProgress.cfg ReleaseProgress.tla \
+  > .check-logs/publication-graph.log 2>&1 || {
+    cat .check-logs/publication-graph.log >&2
+    exit 1
+  }
+rustc --edition=2021 -D warnings check_publication.rs -o "$metadata_root/check_publication"
+"$metadata_root/check_publication" "$graph.dot" | tee .check-logs/publication.log

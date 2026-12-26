@@ -124,6 +124,22 @@ publication. It does not implement them or cover unbounded churn, weak
 memory or hardware completion. See Lamport's [Specifying Systems](https://lamport.azurewebsites.net/tla/book.html)
 for the distinction between safety and liveness.
 
+## Rust publication decision cross-check
+
+The runner also requires rustc with edition 2021 support. It exports the
+checked two-edit graph using pinned TLC and compiles a dependency-free
+host probe. For every source state, an edge changing A from unreleased
+to released supplies the expected decision. The Rust predicate receives
+a snapshot and local clearance evidence, never the actual coupling.
+It must agree at all 291 states, including the three permitted sources.
+Ignoring revision freshness must yield six extra permits, comparing
+parity two. These are disagreements with the strict policy. Some stale
+observations happen to remain true, so these counts are not counts of
+physical hazards. The parser depends on this TLC version and config.
+
+This compares publication eligibility only. It does not check the other
+Rust transitions, obtain real kernel traces or establish liveness in Rust.
+
 ## Invariants modeled
 
 - No untracked commit after a revocation; previously admitted tracked work may finish.
