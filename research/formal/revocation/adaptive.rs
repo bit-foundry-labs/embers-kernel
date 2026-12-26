@@ -6,6 +6,7 @@ use super::{choose, Evidence, Grant, Hint, Service};
 
 #[derive(Clone, Copy)]
 enum Rule {
+    Value { errors: u8, fee: u8, assumed: u8 },
     Fixed,
     Adaptive,
     Assisted { errors: u8, fee: u8 },
@@ -17,7 +18,8 @@ struct Memory {
     last: u8,
     flipped: bool,
     surprised: bool,
-    samples: usize,
+    samples: u8,
+    hits: u8,
 }
 
 impl Memory {
@@ -28,6 +30,7 @@ impl Memory {
     fn observe(&mut self, route: u8, work: u8) {
         // With exactly two routes and known prices, a miss reveals the other.
         let cheap = route ^ u8::from(work == 5);
+        self.hits += u8::from(self.predict() == cheap);
         let changed = cheap != self.last;
         self.surprised = self.samples >= 2 && changed != self.flipped;
         self.flipped = self.samples > 0 && changed;
@@ -46,29 +49,87 @@ fn affordable(balance: u8, steps: u8, fee: u8) -> bool {
     slack >= fee && (slack < 4 || slack - fee >= 4)
 }
 
-fn complete(history: u8, rule: Rule, mut budget: u8) -> bool {
+// Estimate completion before requesting the current hint. The local rate
+// adds one hit and one miss, rounded to tenths. Freeze both rates and
+// assume independent outcomes within this forecast only. Replan after
+// each observed charge. The assumed hint rate is an input, never measured
+// from the error mask. These are synthetic probabilities, not guarantees.
+fn consult(memory: &Memory, balance: u8, steps: u8, fee: u8, assumed: u8) -> bool {
+    assert!((1..=8).contains(&steps) && assumed <= 10);
+    let Some(slack) = balance.checked_sub(steps) else {
+        return false;
+    };
+    if slack < fee || slack >= 4 * steps {
+        return false;
+    }
+    let samples = memory.samples + 2;
+    let local = (10 * (memory.hits + 1) + samples / 2) / samples;
+
+    // Reserve one unit per step. A miss consumes four more. Each row
+    // scales completion by 10^n (at most 10^8). Descending slack keeps
+    // all needed entries from the previous row intact. Ties stay local.
+    let mut best = [1u32; 32];
+    for n in 1..=steps {
+        for s in (0..=slack).rev() {
+            let score = |rate: u8, cost: u8| {
+                let Some(left) = s.checked_sub(cost) else {
+                    return 0;
+                };
+                let miss = left.checked_sub(4).map_or(0, |i| best[usize::from(i)]);
+                u32::from(rate) * best[usize::from(left)] + u32::from(10 - rate) * miss
+            };
+            let skip = score(local, 0);
+            let buy = score(assumed, fee);
+            if n == steps {
+                return buy > skip;
+            }
+            best[usize::from(s)] = skip.max(buy);
+        }
+    }
+    unreachable!()
+}
+
+fn complete(history: u8, rule: Rule, budget: u8) -> bool {
+    replay(history, rule, budget).0
+}
+
+// Return completion and the epoch mask of requested hints, including
+// a request followed by a work charge that exhausts the budget.
+fn replay(history: u8, rule: Rule, mut budget: u8) -> (bool, u8) {
+    let mut requests = 0;
     let mut service = Service::default();
     let mut memory = Memory::default();
     for t in 0..8 {
         service.fail();
         let epoch = service.epoch;
         let proof = Evidence { epoch, eligible: 3 };
-        let cheap = (history >> t) & 1;
-        let (route, fee) = match rule {
-            Rule::Fixed => (0, 0),
+        let request = match rule {
+            Rule::Value { errors, fee, assumed } if consult(&memory, budget, 8 - t, fee) => {
+                Some((errors, fee))
+            }
             Rule::Assisted { errors, fee } | Rule::Reserved { errors, fee }
                 if (t < 2 || memory.surprised)
                     && (matches!(rule, Rule::Assisted { .. }) || affordable(budget, 8 - t, fee)) =>
             {
-                let hint = Hint { epoch, route: cheap ^ ((errors >> t) & 1) };
-                (choose(proof, Some(hint)).unwrap(), fee)
+                Some((errors, fee))
             }
-            _ => (memory.predict(), 0),
+            _ => None,
+        };
+        // Only the fixture reads the hidden route and epoch error, after the decision.
+        let cheap = (history >> t) & 1;
+        let (route, fee) = if let Some((errors, fee)) = request {
+            requests |= 1 << t;
+            let hint = Hint { epoch, route: cheap ^ ((errors >> t) & 1) };
+            (choose(proof, Some(hint)).unwrap(), fee)
+        } else if matches!(rule, Rule::Fixed) {
+            (0, 0)
+        } else {
+            (memory.predict(), 0)
         };
         let work = if route == cheap { 1 } else { 5 };
         let Some(left) = budget.checked_sub(work + fee) else {
             assert_eq!(service.active, None);
-            return false;
+            return (false, requests);
         };
         budget = left;
         assert!(service.publish(proof, Some(Grant { epoch, route })));
@@ -76,7 +137,7 @@ fn complete(history: u8, rule: Rule, mut budget: u8) -> bool {
             memory.observe(route, work);
         }
     }
-    true
+    (true, requests)
 }
 
 // The low bit is the first cheap route. Bits 0 through 6 of transitions
@@ -90,7 +151,37 @@ fn group(history: u8) -> Option<usize> {
     }
 }
 
+fn check_consultation() {
+    // Cheap routes 0,0,0,1,1,0,0,1 in chronological order.
+    let history = 0b1001_1000;
+    let value = |assumed, errors| Rule::Value { errors, fee: 1, assumed };
+    assert!(complete(history, Rule::Assisted { errors: 0, fee: 1 }, 20));
+    assert!(!complete(history, Rule::Reserved { errors: 0, fee: 1 }, 20));
+    assert_eq!(replay(history, value(10, 0), 20), (true, 0b1110_0000));
+    assert_eq!(replay(history, value(9, 0), 20), (false, 0b0000_0011));
+
+    // Change the current and all later hidden bits independently. Even
+    // when completion changes, the request through this epoch must agree.
+    for t in 0..8 {
+        let suffix = u8::MAX << t;
+        let through = !(suffix << 1);
+        for routes in [history, history ^ suffix] {
+            for errors in [0, suffix] {
+                let (_, requests) = replay(routes, value(10, errors), 20);
+                assert_eq!(requests & through, 0b1110_0000 & through);
+            }
+        }
+    }
+    let cold = Memory::default();
+    assert!(!consult(&cold, 8, 8, 1, 10));
+    assert!(!consult(&cold, 8, 8, 0, 5));
+    assert!(!consult(&cold, 40, 8, 1, 10));
+    assert!(!consult(&cold, 9, 8, 1, 10));
+    assert!(consult(&cold, 2, 1, 1, 10));
+}
+
 pub(super) fn run() {
+    check_consultation();
     const SCALE: u64 = 100_000_000;
     for budget in [16, 20, 24] {
         for p in [5u64, 7, 9, 10] {
