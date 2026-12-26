@@ -298,8 +298,23 @@ def probe_symbol(symbols, feature):
     return int(address, 16)
 
 
+STATE_READY = "BOOTSTATE: fifth page initialized and checked"
+
+
+def check_state_receipt(serial, frame, read_word):
+    lines = serial.splitlines()
+    claims = [line for line in lines if line.startswith("MEMORY: frame claim 1 = ")]
+    check(len(claims) == 1 and re.fullmatch(r"MEMORY: frame claim 1 = 0x[0-9a-f]{16}", claims[0]),
+          "missing or ambiguous initial reservation")
+    check(lines.count(STATE_READY) == 1 and lines.index(claims[0]) < lines.index(STATE_READY),
+          "invalid state initialization sequence")
+    first = int(claims[0].split()[-1], 16)
+    check(first != 0 and first % PAGE == 0 and read_word(frame) == first,
+          "state receipt differs from initial reservation")
+
+
 def inspect_state_slot(symbol, stack, rw, candidate, root, read_word, physical_bits, image):
-    """Check the unused fifth page without reading or writing its contents."""
+    """Validate the fifth page mapping before reading the guest receipt."""
     check(symbol == stack, "probe symbol differs from logged stack")
     slot = stack + STACK_BYTES
     end = slot + PAGE
@@ -554,7 +569,8 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
             candidates = derive_candidates(loads, text)
             stack_base = feature_stack_base(text, loads) if feature_stack else None
             if not feature_stack:
-                check(STACK_BASE_LINE.search(text) is None and "BOOTSTACK:" not in text,
+                check(STACK_BASE_LINE.search(text) is None and "BOOTSTACK:" not in text
+                      and "BOOTSTATE:" not in text,
                       "default kernel unexpectedly logged feature stack")
             monitor = Qmp(qmp_path)
             monitor.execute("stop")
@@ -614,7 +630,8 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                 )
                 frame = inspect_state_slot(storage, stack_base, loads[2], candidates[2],
                                            root, read_word, physical_bits, packaged)
-                print(f"PASS: {cpu} unused state slot frame={frame:#x} matches ELF BSS, "
+                check_state_receipt(text, frame, read_word)
+                print(f"PASS: {cpu} state receipt verified, slot frame={frame:#x} matches ELF BSS, "
                       "supervisor RW under inherited root")
                 print(f"PASS: feature-only stack 4 pages/8 endpoints mapped in {cpu}")
                 print(f"  BSS stack VA=0x{stack_base:016x}; observed PTE bits: {rights}")
@@ -826,6 +843,15 @@ def self_test() -> None:
                                   root, words.__getitem__, 40, image)
 
     assert slot_check() == 0x0FF4D000
+    claim = "MEMORY: frame claim 1 = 0x0000000000100000"
+    receipt = {0x0FF4D000: 0x100000}
+    report = claim + "\n" + STATE_READY
+    check_state_receipt(report, 0x0FF4D000, receipt.__getitem__)
+    rejected(lambda: check_state_receipt(report, 0x0FF4D000, lambda _: 0), "state receipt")
+    rejected(lambda: check_state_receipt(report, 0x0FF4D000, lambda _: 0x101000), "state receipt")
+    for bad in [claim, STATE_READY + "\n" + claim, report + "\n" + STATE_READY]:
+        rejected(lambda: check_state_receipt(bad, 0x0FF4D000, receipt.__getitem__),
+                 "invalid state initialization sequence")
     rejected(lambda: slot_check(address=stack_start + PAGE), "probe symbol differs")
     rejected(lambda: slot_check(segment=dict(rw, memsz=6 * PAGE - 1)), "exceeds RW segment")
     full = dict(rw, filesz=6 * PAGE)

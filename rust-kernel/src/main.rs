@@ -340,6 +340,13 @@ fn run_kernel(state: kernel_state::KernelState<16>) -> ! {
         serial_write_hex(base);
         serial_write("\n");
         serial_write("STACK: four aligned BSS pages writable under inherited mappings\n");
+        // SAFETY: Only this BSP reaches the probe, interrupts are disabled,
+        // and no exception handler uses the private fifth page.
+        if !unsafe { transition_stack::install_state(state) } {
+            serial_write("ERROR: boot state installation failed\n");
+            halt_forever();
+        }
+        serial_write("BOOTSTATE: fifth page initialized and checked\n");
     }
 
     #[cfg(feature = "fault-ud")]

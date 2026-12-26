@@ -7,12 +7,12 @@ pub struct KernelState<const N: usize> {
     boot_map: BootMapSnapshot,
 }
 
-// Compile the proposed slot layout on both the host and the opt-in target.
-// No instance is installed in the guest. OnceCell needs exclusive handoff
-// between writers and is not a synchronization primitive for multiple CPUs.
+// The feature probe and host fixture both require exclusive access.
+// The first word is a diagnostic receipt for paused QEMU, never authority.
 #[cfg(any(test, feature = "transition-stack-smoke"))]
 #[repr(C, align(4096))]
-struct StatePage {
+pub(crate) struct StatePage {
+    first_frame: u64,
     slot: core::cell::OnceCell<KernelState<16>>,
 }
 
@@ -21,6 +21,43 @@ const _: () = {
     assert!(core::mem::size_of::<StatePage>() == crate::memory::PAGE_BYTES as usize);
     assert!(core::mem::align_of::<StatePage>() == crate::memory::PAGE_BYTES as usize);
 };
+
+#[cfg(any(test, feature = "transition-stack-smoke"))]
+impl StatePage {
+    pub(crate) const fn new() -> Self {
+        Self {
+            first_frame: 0,
+            slot: core::cell::OnceCell::new(),
+        }
+    }
+
+    // Any failure after insertion is terminal. Never reset or reissue the pool.
+    pub(crate) fn install(&mut self, state: KernelState<16>) -> bool {
+        let Some(boot) = state.reservation(0) else {
+            return false;
+        };
+        let regions = state.boot_regions();
+        let summary = (
+            regions.len(),
+            regions.first().copied(),
+            regions.last().copied(),
+        );
+        if regions.is_empty() || boot.start == 0 || self.slot.set(state).is_err() {
+            return false;
+        }
+        let Some(saved) = core::hint::black_box(&self.slot).get() else {
+            return false;
+        };
+        let map = saved.boot_regions();
+        let observed = (map.len(), map.first().copied(), map.last().copied());
+        if saved.reservation(0) != Some(boot) || observed != summary {
+            return false;
+        }
+        self.first_frame = boot.start;
+        core::hint::black_box(&*self);
+        true
+    }
+}
 
 impl<const N: usize> KernelState<N> {
     pub fn new(frames: TransactionalFrameAllocator<N>, boot_map: BootMapSnapshot) -> Self {
@@ -61,31 +98,31 @@ mod tests {
 
     #[test]
     fn fifth_page_preserves_first_state_and_rejects_replacement() {
-        use core::cell::OnceCell;
         use core::mem::{offset_of, size_of};
 
         assert_eq!(offset_of!(HostProbe, page), 4 * 4096);
         assert_eq!(size_of::<HostProbe>(), 5 * 4096);
         let mut probe = Box::new(HostProbe {
             stack: [0xa5; 4 * 4096],
-            page: StatePage {
-                slot: OnceCell::new(),
-            },
+            page: StatePage::new(),
         });
         assert!(probe.page.slot.get().is_none());
 
         // Lend the producer exclusive access. It exits before the consumer
         // borrows the slot. No lock or shared mutable static is involved.
         std::thread::scope(|scope| {
-            let slot = &mut probe.page.slot;
+            let page = &mut probe.page;
             scope.spawn(move || {
                 let mut state = fixture::<16>(MIN_PHYSICAL_ADDRESS);
                 state.reserve(1, 7).unwrap();
-                assert!(slot.set(state).is_ok());
+                assert!(page.install(state));
             });
         });
 
+        assert_eq!(probe.page.first_frame, MIN_PHYSICAL_ADDRESS);
         let other = MIN_PHYSICAL_ADDRESS + 8 * PAGE_BYTES;
+        assert!(!probe.page.install(fixture::<16>(other)));
+        assert_eq!(probe.page.first_frame, MIN_PHYSICAL_ADDRESS);
         let Err(rejected) = probe.page.slot.set(fixture::<16>(other)) else {
             panic!("second initialization replaced the first state");
         };

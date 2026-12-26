@@ -69,11 +69,11 @@ pub fn validate_storage_range(base: u64, bytes: usize) -> Result<(), StackProbeE
 #[repr(C, align(4096))]
 struct ProbeStorage {
     stack: [u8; STACK_BYTES],
-    state_slot: [u8; PAGE_BYTES],
+    state_slot: crate::kernel_state::StatePage,
 }
 
-// Reserve a distinct page above the downward-growing stack. The slot is
-// untyped storage only. No KernelState is constructed or read here.
+// Reserve a distinct page above the downward-growing stack. Only this
+// feature can install the state, without activating the adjacent stack.
 #[cfg(feature = "transition-stack-smoke")]
 const _: () = {
     use crate::kernel_state::KernelState;
@@ -93,8 +93,20 @@ const _: () = {
 #[unsafe(no_mangle)]
 static mut EMBERS_M06_PROBE_STORAGE: ProbeStorage = ProbeStorage {
     stack: [0; STACK_BYTES],
-    state_slot: [0; PAGE_BYTES],
+    state_slot: crate::kernel_state::StatePage::new(),
 };
+
+/// # Safety
+/// The single BSP must have exclusive access to the mapped probe page.
+/// No interrupt handler or other CPU may access it during installation.
+#[cfg(feature = "transition-stack-smoke")]
+pub unsafe fn install_state(state: crate::kernel_state::KernelState<16>) -> bool {
+    // SAFETY: Only the fifth page is borrowed, with exclusivity from the
+    // caller. The stack probe has finished and holds no live references.
+    let page = unsafe { core::ptr::addr_of_mut!(EMBERS_M06_PROBE_STORAGE.state_slot) };
+    // SAFETY: The page is statically initialized, aligned and exclusively held.
+    unsafe { (*page).install(state) }
+}
 
 /// Probe the first and last byte of each 4 KiB page, restoring original bytes.
 ///
