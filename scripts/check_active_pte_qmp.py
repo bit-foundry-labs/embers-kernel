@@ -311,6 +311,9 @@ def check_state_receipt(serial, frame, read_word):
     first = int(claims[0].split()[-1], 16)
     check(first != 0 and first % PAGE == 0 and read_word(frame) == first,
           "state receipt differs from initial reservation")
+    # StatePage pins the repr(u8) tag at byte eight. Ignore the rest of
+    # this little-endian word, which can contain padding.
+    check(read_word(frame + 8) & 0xff == 1, "state slot is not installed")
 
 
 def inspect_state_slot(symbol, stack, rw, candidate, root, read_word, physical_bits, image):
@@ -631,7 +634,7 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                 frame = inspect_state_slot(storage, stack_base, loads[2], candidates[2],
                                            root, read_word, physical_bits, packaged)
                 check_state_receipt(text, frame, read_word)
-                print(f"PASS: {cpu} state receipt verified, slot frame={frame:#x} matches ELF BSS, "
+                print(f"PASS: {cpu} state tag and receipt verified, slot frame={frame:#x} matches ELF BSS, "
                       "supervisor RW under inherited root")
                 print(f"PASS: feature-only stack 4 pages/8 endpoints mapped in {cpu}")
                 print(f"  BSS stack VA=0x{stack_base:016x}; observed PTE bits: {rights}")
@@ -844,11 +847,15 @@ def self_test() -> None:
 
     assert slot_check() == 0x0FF4D000
     claim = "MEMORY: frame claim 1 = 0x0000000000100000"
-    receipt = {0x0FF4D000: 0x100000}
+    receipt = {0x0FF4D000: 0x100000, 0x0FF4D008: 0xAB01}
     report = claim + "\n" + STATE_READY
     check_state_receipt(report, 0x0FF4D000, receipt.__getitem__)
     rejected(lambda: check_state_receipt(report, 0x0FF4D000, lambda _: 0), "state receipt")
     rejected(lambda: check_state_receipt(report, 0x0FF4D000, lambda _: 0x101000), "state receipt")
+    for tag in (0, 2, 0xff):
+        wrong_tag = {**receipt, 0x0FF4D008: tag}
+        rejected(lambda: check_state_receipt(report, 0x0FF4D000, wrong_tag.__getitem__),
+                 "state slot is not installed")
     for bad in [claim, STATE_READY + "\n" + claim, report + "\n" + STATE_READY]:
         rejected(lambda: check_state_receipt(bad, 0x0FF4D000, receipt.__getitem__),
                  "invalid state initialization sequence")

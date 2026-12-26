@@ -29,6 +29,7 @@ enum StateSlot {
 
 #[cfg(any(test, feature = "transition-stack-smoke"))]
 const _: () = {
+    assert!(core::mem::offset_of!(StatePage, slot) == 8);
     assert!(core::mem::size_of::<StatePage>() == crate::memory::PAGE_BYTES as usize);
     assert!(core::mem::align_of::<StatePage>() == crate::memory::PAGE_BYTES as usize);
 };
