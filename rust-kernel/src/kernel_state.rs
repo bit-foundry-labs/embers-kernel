@@ -158,7 +158,9 @@ mod tests {
         assert_eq!(probe.page.first_frame, MIN_PHYSICAL_ADDRESS);
         assert!(probe.page.matches_boot(MIN_PHYSICAL_ADDRESS, 2));
         assert!(!probe.page.matches_boot(MIN_PHYSICAL_ADDRESS, 1));
-        assert!(!probe.page.matches_boot(MIN_PHYSICAL_ADDRESS + PAGE_BYTES, 2));
+        assert!(!probe
+            .page
+            .matches_boot(MIN_PHYSICAL_ADDRESS + PAGE_BYTES, 2));
         let other = MIN_PHYSICAL_ADDRESS + 8 * PAGE_BYTES;
         assert!(!probe.page.install(fixture::<16>(other)));
         assert_eq!(probe.page.first_frame, MIN_PHYSICAL_ADDRESS);
