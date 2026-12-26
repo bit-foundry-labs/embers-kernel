@@ -127,3 +127,7 @@ run_tlc -workers 1 -dump dot "$graph" -config ReleaseProgress.cfg ReleaseProgres
   }
 rustc --edition=2021 -D warnings check_publication.rs -o "$metadata_root/check_publication"
 "$metadata_root/check_publication" "$graph.dot" | tee .check-logs/publication.log
+
+# Reuse the same graph for a separate paired comparison after all baseline checks.
+rustc --edition=2021 -D warnings paired_release.rs -o "$metadata_root/paired_release"
+"$metadata_root/paired_release" "$graph.dot" | tee .check-logs/paired-release.log
