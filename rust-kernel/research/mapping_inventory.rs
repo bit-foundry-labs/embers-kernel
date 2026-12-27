@@ -228,6 +228,80 @@ fn complete_pair_is_order_independent_but_capture_is_pinned() {
 }
 
 #[test]
+fn agreement_without_an_identity_is_rejected() {
+    // QEMU reports an all-zero UUID for every boot started without one, so two
+    // unlabelled boots agree with each other. That must not count as a match.
+    let (specs, rows) = fixture();
+    for missing in [
+        Capture {
+            elf_sha256: [0; 32],
+            ..CAPTURE
+        },
+        Capture { boot: 0, ..CAPTURE },
+        Capture {
+            sample: 0,
+            ..CAPTURE
+        },
+        Capture {
+            inherited_root: 0,
+            ..CAPTURE
+        },
+    ] {
+        let mut same = rows.clone();
+        for row in &mut same {
+            row.capture = missing;
+            if row.root == CAPTURE.inherited_root {
+                row.root = missing.inherited_root;
+            }
+        }
+        assert_eq!(
+            validate(missing, CANDIDATE, &specs, &same),
+            Err(Reject::Identity)
+        );
+    }
+}
+
+#[test]
+fn a_difference_in_any_identity_bit_is_rejected() {
+    let (specs, rows) = fixture();
+    for bit in 0..512 {
+        let mut other = CAPTURE;
+        match bit {
+            0..256 => other.elf_sha256[bit / 8] ^= 1 << (bit % 8),
+            256..384 => other.boot ^= 1 << (bit - 256),
+            384..448 => other.sample ^= 1 << (bit - 384),
+            _ => other.inherited_root ^= 1 << (bit - 448),
+        }
+        let mut mixed = rows.clone();
+        mixed[0].capture = other;
+        assert_eq!(
+            validate(CAPTURE, CANDIDATE, &specs, &mixed),
+            Err(Reject::Identity),
+            "identity bit {bit}"
+        );
+    }
+}
+
+#[test]
+fn moved_reordered_and_extra_observations_are_rejected() {
+    let (specs, rows) = fixture();
+    let check = |r: &[Observation]| validate(CAPTURE, CANDIDATE, &specs, r);
+    for i in 0..rows.len() {
+        let mut bad = rows.clone();
+        bad[i].extent.start += PAGE;
+        assert_eq!(check(&bad), Err(Reject::Extent));
+        bad[i] = rows[i].clone();
+        bad.push(rows[i].clone());
+        assert_eq!(check(&bad), Err(Reject::Inventory));
+        bad.pop();
+        if rows[i].extent.frames.len() > 1 {
+            bad[i].extent.frames.reverse();
+            assert_eq!(check(&bad), Err(Reject::Backing));
+        }
+    }
+}
+
+#[test]
 fn every_root_and_role_requires_exactly_one_complete_observation() {
     let (specs, rows) = fixture();
     let check = |r: &[Observation]| validate(CAPTURE, CANDIDATE, &specs, r);

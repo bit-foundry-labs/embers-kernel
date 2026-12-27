@@ -63,7 +63,7 @@ The `delegation_research/interleavings.rs` tests extend the **test-only**
 delegation model introduced in merged PR #112. A `Handle` contains a slot and
 generation; reusing a test-fixture slot increments its generation, so the old
 handle fails validation. A separate parent version increments on successful
-delegation and test-fixture retirement. Two requests may observe the same
+delegation, charge and test-fixture retirement. Two requests may observe the same
 parent version, but the modeled serialized commit rechecks the current
 version, owner, generation and budget **before** changing the table. A rejected
 stale observation leaves all records unchanged. The version check rejects

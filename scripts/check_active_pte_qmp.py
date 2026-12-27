@@ -386,11 +386,14 @@ def check_capture_controls(checker, expected, rows, previous):
     check(len(rows) == 3, "expected exactly three LOAD records")
     verify_capture(checker, expected, rows, 0, "current boot")
     for i, row in enumerate(rows):
-        for field, offset in (("digest", 0), ("boot", 32), ("sample", 48), ("root", 56)):
-            mixed = list(rows)
-            mixed[i] = bytearray(row)
-            mixed[i][offset] ^= 1
-            verify_capture(checker, expected, mixed, 2, f"LOAD {i} changed {field}")
+        # First and last byte, so a parser that reads part of a field fails too.
+        for field, offsets in (("digest", (0, 31)), ("boot", (32, 47)),
+                               ("sample", (48, 55)), ("root", (56, 63))):
+            for offset in offsets:
+                mixed = list(rows)
+                mixed[i] = bytearray(row)
+                mixed[i][offset] ^= 1
+                verify_capture(checker, expected, mixed, 2, f"LOAD {i} changed {field} at byte {offset}")
 
         # The final u64 is the last physical frame. Preserve alignment and
         # all identity fields so only the backing comparison can reject it.
@@ -407,7 +410,7 @@ def check_capture_controls(checker, expected, rows, previous):
             verify_capture(checker, expected, mixed, 2, f"LOAD {i} previous boot")
 
 
-def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
+def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False, ovmf: Path | None = None) -> None:
     check(cpu in ("qemu64", "max"), "unsupported QEMU CPU profile")
     image = elf.read_bytes()
     loads = parse_loads(image)
@@ -431,32 +434,36 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
         for _ in range(2):
             boot = uuid.uuid4()
             expected, rows = capture_once(cpu, disk, loads, feature_stack, boot, digest,
-                                          hashlib.sha256(packaged).digest(), entry_point)
+                                          hashlib.sha256(packaged).digest(), entry_point, ovmf)
             check_capture_controls(checker, expected, rows, previous)
             previous = rows
         print(f"PASS: {cpu} inherited LOADs matched twice; whole and three single-LOAD replays rejected")
-        print("  Each boot rejected 12 identity changes and three incorrect final frames")
+        print("  Each boot rejected 24 identity changes and three incorrect final frames")
         print("  Partial evidence only. No replacement root or transition approval.")
 
 
-def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point):
+def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point, ovmf):
     with tempfile.TemporaryDirectory(prefix="embers-pte-") as directory:
         location = Path(directory)
+        # The per-run file separates serial logs, but the guest prints no UUID.
+        # Matching CR3 values alone cannot detect a substituted same-layout log.
         serial = location / "serial.log"
         qmp_path = location / "qmp.sock"
         entry_log = location / "entry.log"
         # QEMU logs the CPU state once, before the first kernel instruction runs.
         trace = ["-d", "cpu,exec", "-dfilter", f"{entry_point:#x}+1", "-D", str(entry_log)]
+        firmware = ["-bios", str(ovmf.resolve(strict=True))] if ovmf else []
         process = subprocess.Popen([
             "qemu-system-x86_64", "-uuid", str(boot), "-cpu", cpu, "-m", "256M",
-            "-cdrom", str(iso.resolve()), "-display", "none",
+            *firmware, "-net", "none", "-cdrom", str(iso.resolve()), "-display", "none",
             "-serial", f"file:{serial}", "-monitor", "none",
             "-qmp", f"unix:{qmp_path},server=on,wait=off",
             "-no-reboot", "-no-shutdown", *(trace if feature_stack else []),
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         monitor = None
         try:
-            deadline = time.monotonic() + 15
+            timeout = 60 if ovmf else 15
+            deadline = time.monotonic() + timeout
             text = ""
             while time.monotonic() < deadline:
                 check(process.poll() is None, "QEMU exited before READY")
@@ -466,7 +473,7 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                         break
                 time.sleep(0.05)
             else:
-                raise ValueError("QEMU did not report READY in 15 seconds")
+                raise ValueError(f"QEMU did not report READY in {timeout} seconds")
             observed = serial_cr3(text)
             early_rsp = serial_bsp_rsp(text) if not feature_stack else None
             physical_bits = validate_paging_snapshot(text)
@@ -532,6 +539,12 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                 )
                 print(f"PASS: feature-only stack 4 pages/8 endpoints mapped in {cpu}")
                 print(f"  BSS stack VA=0x{stack_base:016x}; observed PTE bits: {rights}")
+            # Report the actual inherited leaf, independently of the BSS stack.
+            _, chain = walk_4k_only(root, serial_bsp_rsp(text) - 8, read_word,
+                                    physical_bits, allow_stack_2m=True)
+            leaf = "2 MiB" if len(chain) == 3 else "4 KiB"
+            firmware_name = "OVMF" if ovmf else "BIOS"
+            print(f"  {firmware_name} {cpu} feature_stack={feature_stack} early BSP RSP-8 leaf={leaf}")
             print("  QEMU host observation, NOT verified effective permissions or ownership")
             # Controller expectations use the build ELF and serial-derived candidates.
             # The observation uses the ISO digest, QMP UUID, CR3 and walked frames.
@@ -853,18 +866,20 @@ if __name__ == "__main__":
     args.add_argument("--feature-stack", action="store_true",
                       help="inspect separately built transition-stack feature ELF")
     args.add_argument("--cpu", choices=("qemu64", "max"))
+    args.add_argument("--ovmf", type=Path, help="boot with a combined OVMF firmware image")
     args.add_argument("--iso", type=Path)
     args.add_argument("--elf", type=Path)
     parsed = args.parse_args()
     try:
         if parsed.self_test:
             check(parsed.cpu is None and parsed.iso is None and parsed.elf is None
-                  and not parsed.feature_stack,
+                  and not parsed.feature_stack and parsed.ovmf is None,
                   "self-test takes no QEMU arguments")
             self_test()
         else:
             check(parsed.cpu and parsed.iso and parsed.elf,
                   "live mode needs --cpu, --iso and --elf")
-            run(parsed.cpu, parsed.iso, parsed.elf, parsed.feature_stack)
+            run(parsed.cpu, parsed.iso, parsed.elf, parsed.feature_stack, parsed.ovmf)
     except (OSError, ValueError, KeyError, TimeoutError) as error:
         raise SystemExit(f"FAIL: {error}") from error
+
