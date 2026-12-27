@@ -95,7 +95,13 @@ fn complete(history: u8, rule: Rule, budget: u8) -> bool {
 
 // Return completion and the epoch mask of requested hints, including
 // a request followed by a work charge that exhausts the budget.
-fn replay(history: u8, rule: Rule, mut budget: u8) -> (bool, u8) {
+fn replay(history: u8, rule: Rule, budget: u8) -> (bool, u8) {
+    let (done, mask, _) = measured(history, rule, budget);
+    (done, mask)
+}
+
+fn measured(history: u8, rule: Rule, mut budget: u8) -> (bool, u8, u8) {
+    let mut paid = 0;
     let mut requests = 0;
     let mut service = Service::default();
     let mut memory = Memory::default();
@@ -119,6 +125,9 @@ fn replay(history: u8, rule: Rule, mut budget: u8) -> (bool, u8) {
         let cheap = (history >> t) & 1;
         let (route, fee) = if let Some((errors, fee)) = request {
             requests |= 1 << t;
+            // Account for a payable positive fee even on the terminal
+            // failed attempt. An unfunded request cannot complete.
+            paid += u8::from(fee > 0 && budget >= fee);
             let hint = Hint { epoch, route: cheap ^ ((errors >> t) & 1) };
             (choose(proof, Some(hint)).unwrap(), fee)
         } else if matches!(rule, Rule::Fixed) {
@@ -129,7 +138,7 @@ fn replay(history: u8, rule: Rule, mut budget: u8) -> (bool, u8) {
         let work = if route == cheap { 1 } else { 5 };
         let Some(left) = budget.checked_sub(work + fee) else {
             assert_eq!(service.active, None);
-            return (false, requests);
+            return (false, requests, paid);
         };
         budget = left;
         assert!(service.publish(proof, Some(Grant { epoch, route })));
@@ -137,7 +146,7 @@ fn replay(history: u8, rule: Rule, mut budget: u8) -> (bool, u8) {
             memory.observe(route, work);
         }
     }
-    (true, requests)
+    (true, requests, paid)
 }
 
 // The low bit is the first cheap route. Bits 0 through 6 of transitions
@@ -182,6 +191,7 @@ fn check_consultation() {
 
 pub(super) fn run() {
     check_consultation();
+    compare_value();
     const SCALE: u64 = 100_000_000;
     for budget in [16, 20, 24] {
         for p in [5u64, 7, 9, 10] {
@@ -252,6 +262,60 @@ pub(super) fn run() {
                     println!("adaptive {name} {budget} {p} {fee} {row:?}");
                 }
             }
+        }
+    }
+}
+
+// Uniform histories, independent epoch errors. Each row has mass
+// 256 * 10^8. Divide by that mass for completion, mean paid hints,
+// and paired win/loss probabilities (including unfinished runs).
+fn compare_value() {
+    const ASSUMED: u8 = 9;
+    const ACTUAL: u64 = 9;
+    let rules = |errors, fee| [
+        Rule::Adaptive,
+        Rule::Assisted { errors, fee },
+        Rule::Reserved { errors, fee },
+        Rule::Value { errors, fee, assumed: ASSUMED },
+    ];
+
+    // Even with no errors, buying twice leaves balances 18,16,15,
+    // 10,5,0 on routes 00011010. The seventh recovery fails.
+    let trace = rules(0, 1).map(|r| measured(0x58, r, 20));
+    assert_eq!(trace.map(|x| x.0), [true, true, true, false]);
+    assert_eq!(trace[3], (false, 3, 2));
+
+    for budget in [16, 20, 24] {
+        for fee in 0..=2 {
+            let mut totals = [0u64; 14];
+            let mut mass = 0;
+            for history in 0..=u8::MAX {
+                for errors in 0..=u8::MAX {
+                    let k = errors.count_ones();
+                    let weight = ACTUAL.pow(8 - k) * (10 - ACTUAL).pow(k);
+                    mass += weight;
+                    let arms = rules(errors, fee).map(|r| measured(history, r, budget));
+                    for (i, (done, _, paid)) in arms.into_iter().enumerate() {
+                        totals[i] += weight * u64::from(done);
+                        totals[4 + i] += weight * u64::from(paid);
+                        if i < 3 && done != arms[3].0 {
+                            totals[8 + 2 * i + usize::from(done)] += weight;
+                        }
+                    }
+                }
+            }
+            assert_eq!(mass, 25_600_000_000);
+            for i in 0..3 {
+                assert_eq!(totals[3] + totals[9 + 2 * i], totals[i] + totals[8 + 2 * i]);
+            }
+            if (budget, fee) == (20, 1) {
+                assert_eq!(totals[3], 19_394_685_856);
+                assert_eq!(totals[7], 159_467_536_640);
+                assert_eq!(totals[12..], [7_474_167_756, 1_705_881_900]);
+            }
+            // Four completions then four paid counts in rules order,
+            // then value-only / comparator-only for each other arm.
+            println!("value {budget} {ACTUAL} {ASSUMED} {fee} {totals:?}");
         }
     }
 }
