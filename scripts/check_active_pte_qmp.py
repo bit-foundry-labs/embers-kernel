@@ -828,6 +828,13 @@ def self_test() -> None:
               "paused": (entry - 8 - direct) & ~(PAGE - 1)}, "wrong huge RSP backing")
     rejected(lambda: walk_4k_only(root, start, huge.__getitem__, 40),
              "unsupported large-page entry")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | PHYSICAL_RAM}),
+             "huge leaf outside observed QEMU RAM")
+    rejected(lambda: probe(words={**huge, 0x2000: huge[0x2000] & ~2}),
+             "supervisor writable")
+    rejected(lambda: probe(words={key: value | 4 for key, value in huge.items()
+                                  if key != entry - direct}),
+             "supervisor writable")
     for bit in range(13, 21):
         rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | (1 << bit)}),
                  "reserved low physical-address bits")
@@ -882,4 +889,3 @@ if __name__ == "__main__":
             run(parsed.cpu, parsed.iso, parsed.elf, parsed.feature_stack, parsed.ovmf)
     except (OSError, ValueError, KeyError, TimeoutError) as error:
         raise SystemExit(f"FAIL: {error}") from error
-
