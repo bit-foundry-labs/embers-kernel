@@ -2,6 +2,8 @@
 
 **An open-source, Rust-first microkernel research project for AI-oriented operating systems.**
 
+Embers boots a freestanding Rust `no_std` kernel on x86-64 in QEMU. It handles early CPU exceptions and tracks physical frames. **The next milestone is taking ownership of paging.** Today, the kernel still runs on the stack and page tables supplied by Limine, the bootloader.
+
 We're investigating what the kernel should control when applications and AI agents compete for CPU time, memory, and eventually accelerator resources. The aim is a small, predictable enforcement layer: capability-based authority, explicit resource budgets, isolation, and measurable performance.
 
 **This is a research effort, not a working general-purpose operating system or a benchmark-proven AI-optimized kernel.**
@@ -10,20 +12,27 @@ We're investigating what the kernel should control when applications and AI agen
 
 ## Independent reviewers wanted
 
-**When can Embers safely stop using the stack Limine gave it?** In [four QEMU boots](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/50413980744), our opt-in test found all 16 pages of the minimum 64 KiB stack window outside the initial allocator pool. We still need to identify the last code that can use those pages. If a function still holds a reference into the old stack, reusing that memory could overwrite data it needs.
+**When can Embers reuse the memory behind its boot stack?** The [December review](https://github.com/bit-foundry-labs/embers-kernel/issues/110#issuecomment-7944107118) found a subtle dependency. `KernelState` owns its data, but the local variable holding it can still live on the old stack. Moving the stack pointer alone would leave that storage behind.
 
-**[Review the stack handoff question in #110](https://github.com/bit-foundry-labs/embers-kernel/issues/110)** · [Try a first contribution](#learn-by-contributing) · [Browse open PRs](https://github.com/bit-foundry-labs/embers-kernel/pulls)
+[Trace your first boot step](#learn-by-contributing) · [Run the kernel](#boot-embers-in-headless-qemu) · [See the latest results](#where-the-code-actually-stands) · [Browse open PRs](https://github.com/bit-foundry-labs/embers-kernel/pulls)
 
-These changes have merged. We still need independent review, especially of the entry assembly and the assumptions behind the tests. You can review the source in a browser without repository write access.
-
-| If you know… | Start here | What would help |
+| If you know… | Start here | A useful result for [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) |
 | --- | --- | --- |
-| Rust and memory ownership | [Stack lifetime model (#132)](https://github.com/bit-foundry-labs/embers-kernel/pull/132) and [kernel state](rust-kernel/src/kernel_state.rs) | Trace one value that survives boot initialization. Does it own its data or retain a reference to the old stack? Link the source that supports your answer. |
-| x86-64 calling conventions | [Entry capture (#133)](https://github.com/bit-foundry-labs/embers-kernel/pull/133) and [entry code](rust-kernel/src/main.rs) | Check the register handoff, stack alignment and eight-byte return slot against the [Limine protocol](https://github.com/limine-bootloader/limine-protocol/blob/trunk/PROTOCOL.md). |
-| Allocators and testing | [Frame checks (#134)](https://github.com/bit-foundry-labs/embers-kernel/pull/134) and [memory tests](rust-kernel/src/memory.rs) | Check whether a partial edge page, a gap or an overlapping descriptor could pass. Identify the test that catches it or propose a missing case. |
-| Exception handling | [Descriptor setup (#80)](https://github.com/bit-foundry-labs/embers-kernel/pull/80) and [unsafe boundaries](rust-kernel/UNSAFE_BOUNDARIES.md) | Review the implicit memory accesses during segment loads and explain what the observed task register selector leaves unknown. |
+| Rust ownership | [`kernel_entry` and `run_kernel`](rust-kernel/src/main.rs), [`KernelState`](rust-kernel/src/kernel_state.rs) | Pick one field. Identify its last use and where its storage must live after a future stack switch. Distinguish a source-level guarantee from what one optimized build happens to do. |
+| x86-64 and compiler output | [Stack measurements](https://github.com/bit-foundry-labs/embers-kernel/issues/110#issuecomment-7944107118) and [transition stack](rust-kernel/src/transition_stack.rs) | The reviewer observed at least 16,216 bytes of use in one build. Would a 16,384-byte stack be sufficient after `check_boot_memory` returns? Report the build, call path and any unmeasured exception overhead. |
+| Test design | [QEMU capture script](scripts/check_active_pte_qmp.py) and [mapping inventory](rust-kernel/research/mapping_inventory.rs) | Two boots can have the same CR3 value. Design a test that substitutes the first boot’s serial log into the second capture and explain how to detect it even when the layout matches. |
 
-For a focused review, [share your evidence](#help-build-it) on #110. Under the [paging contract](docs/PAGING_TRANSITION_V1.md), we keep page-table writes, CR3 replacement, stack switching and frame reclamation blocked.
+Post the commit, evidence and remaining uncertainty on [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110). The [paging contract](docs/PAGING_TRANSITION_V1.md) keeps page-table writes, root replacement, stack switching and frame reclamation blocked.
+
+### Try a test without booting QEMU
+
+With Make and Python 3.10 or newer installed, run this from the repository root.
+
+```bash
+make rust-active-pte-test
+```
+
+Look for `PASS` and `no live QEMU`. In [`self_test`](scripts/check_active_pte_qmp.py), find the `huge` fixture. Why does the inherited stack check accept a 2 MiB page while the ELF check rejects the same mapping? Compare the calls to `walk_4k_only` and look for `allow_stack_2m`.
 
 ## Research challenges
 
@@ -31,10 +40,10 @@ Pick one question and share a result someone else can reproduce. The time estima
 
 | Challenge | Starting point and reading | First contribution |
 | --- | --- | --- |
-| Follow the boot sequence (beginner, 1–2 hours) | [#89](https://github.com/bit-foundry-labs/embers-kernel/issues/89) and [Rust boot notes](rust-kernel/README.md) | Check one step in the [boot trace](#learn-by-contributing) and flag a missing link or assumption. |
+| Follow the boot sequence (beginner, 1–2 hours) | [#89](https://github.com/bit-foundry-labs/embers-kernel/issues/89) and [Rust boot notes](rust-kernel/README.md) | Coordinate with the existing volunteer and verify one step in the [boot trace](#learn-by-contributing). |
 | Test capability revocation (intermediate, 2–4 hours) | [#14](https://github.com/bit-foundry-labs/embers-kernel/issues/14), [model (#111)](https://github.com/bit-foundry-labs/embers-kernel/pull/111) and [seL4 capabilities](https://docs.sel4.systems/Tutorials/capabilities.html) | Describe what should happen to an operation admitted just before revocation. Identify the assumption that determines your answer. |
-| Challenge the scheduler (intermediate, 2–5 hours) | [#4](https://github.com/bit-foundry-labs/embers-kernel/issues/4), [baselines (#119)](https://github.com/bit-foundry-labs/embers-kernel/pull/119) and [OSTEP scheduling](https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched.pdf) | Choose arrival times and CPU bursts for three tasks. Predict their dispatch order and compare waiting times under both policies. |
-| Check mapping evidence (advanced, 3–6 hours) | [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) and [inventory checks (#126)](https://github.com/bit-foundry-labs/embers-kernel/pull/126) | Find where the checker rejects observations from different boots. Propose a host test for a mismatch the current fixtures miss. |
+| Challenge the scheduler (intermediate, 2–5 hours) | [#4](https://github.com/bit-foundry-labs/embers-kernel/issues/4), [baselines (#119)](https://github.com/bit-foundry-labs/embers-kernel/pull/119) and [OSTEP scheduling](https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched.pdf) | Extend the [dispatch tests](experiments/scheduler-baseline/tests/dispatch_oracle.rs) with a partially funded job. Predict which job runs when its budget expires. |
+| Check a firmware difference (advanced, 3–6 hours) | [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110), [boot workflow](.github/workflows/rust-boot.yml) and [UEFI report](https://github.com/bit-foundry-labs/embers-kernel/issues/110#issuecomment-7964777253) | Compare the initial allocator pool under BIOS and OVMF at the same RAM size. Report the selected range and which memory descriptor limits it. |
 | Turn a paper into an experiment (research, 2–4 hours) | [#4](https://github.com/bit-foundry-labs/embers-kernel/issues/4), [research roadmap](docs/CONTRIBUTOR_ROADMAP.md) and [USENIX OSDI proceedings](https://www.usenix.org/conferences/byname/179) | Pick a resource policy, name a deterministic baseline and describe a measurement that would contradict the paper’s prediction in Embers. |
 
 ## Validation Lab
@@ -45,15 +54,9 @@ Pick one question and share a result someone else can reproduce. The time estima
 
 ## The engineering idea
 
-**Keep enforcement deterministic; keep intelligence outside the trusted kernel.**
+We are designing a small, capability-based microkernel. Each resource operation should require explicit authority. A scheduling suggestion cannot grant that authority. If a policy service stops responding, the kernel should still have a deterministic way to allocate CPU time.
 
-- **Original microkernel:** target Rust `no_std`, x86-64 and reproducible QEMU experiments. This is not a Linux fork.
-- **Capabilities, not ambient privilege:** explicit authority for memory, processes, IPC, and eventual compute resources; test revocation and stale-handle behavior.
-- **AI-aware without AI in the kernel:** untrusted user-space services may propose scheduling or resource policies, but cannot grant themselves authority.
-- **Bounded resources and fair fallback:** investigate CPU budgets, admission, latency, starvation, and safe recovery before attempting accelerator integration.
-- **Evidence before claims:** compare proposed adaptations against deterministic baselines; measure IPC costs, tail latency, overhead, and failure behavior.
-
-Embers Kernel is **separate from Emberglass OS**, a Linux-based Rust operating-system environment. They explore related questions but do not share a working kernel.
+The [policy model](experiments/rust-policy-guard/) and [scheduler experiments](experiments/scheduler-baseline/) let contributors test those rules on a host before any privileged implementation. Embers Kernel is independent of Emberglass OS.
 
 ## Where the code actually stands
 
@@ -65,35 +68,41 @@ The default branch **boots a freestanding Rust `no_std` kernel in headless QEMU*
 | M03: CPU exceptions | Kernel GDT/TSS/IDT; deliberate #UD, #PF and #DF QEMU tests | [#27](https://github.com/bit-foundry-labs/embers-kernel/pull/27) |
 | M04: memory map | Validate Limine descriptors; bounded, unique physical-frame accounting | [#28](https://github.com/bit-foundry-labs/embers-kernel/pull/28) |
 | M05: frame ledger | Fixed-capacity symbolic owners, cross-owner rejection and **permanent quarantine** | [#29](https://github.com/bit-foundry-labs/embers-kernel/pull/29) |
-| Proposed research | Capability and AI-aware resource policy architecture | [ADR #3](https://github.com/bit-foundry-labs/embers-kernel/pull/3), [policy model #6](https://github.com/bit-foundry-labs/embers-kernel/pull/6), not kernel features |
+| M06 in progress | Read-only checks of inherited mappings, stack backing and descriptor tables | [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) tracks the conditions for replacing the page tables. |
 
-**Not implemented:** kernel-owned page tables, hardware-enforced user/kernel isolation, ring-3 processes, syscalls, IPC, authenticated capability enforcement, DMA/IOMMU quiescence or a deterministic multitasking scheduler. Frame ledger owner IDs are internal demonstration labels, not secure process identities.
+### What changed in December 2026
 
-A passing QEMU or host-test check proves only the tested milestone. It does **not** establish hardware isolation, kernel-level capability enforcement, production security, scheduler superiority, or a functioning AI operating system.
+[crichalchemist’s UEFI test](https://github.com/bit-foundry-labs/embers-kernel/issues/110#issuecomment-7964777253) exposed a blind spot in our checker. The kernel reached `READY`, but the checker expected 4 KiB pages everywhere. The inherited stack can also use 2 MiB pages. [#145](https://github.com/bit-foundry-labs/embers-kernel/pull/145) added coverage for that case while keeping the 4 KiB requirement for ELF segments and the dedicated test stack.
 
-**Current engineering boundary:** [M06 page-table transition contract](docs/PAGING_TRANSITION_V1.md) specifies the required memory mappings, frame reservations, failure behavior, and QEMU evidence before Embers can safely replace Limine's page-table root. It is a review proposal, not a completed milestone.
+The [December 26 run on main](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52064384538) booted each combination twice on both `max` and `qemu64`, using the default and `transition-stack-smoke` builds. Each page size describes the mapping at one sampled address just below the early stack pointer.
 
-### Recent research and validation progress (December 18, 2026)
+| QEMU firmware | Boots passed | Page size observed at `RSP - 8` |
+| --- | ---: | ---: |
+| BIOS | 8 of 8 | 4 KiB |
+| UEFI via OVMF | 8 of 8 | 2 MiB |
 
-These results come from host models and QEMU experiments. Each row describes what was tested and what remains open.
+These are emulator observations. The full exception suite under UEFI, Secure Boot and physical hardware remain unverified.
 
-| Area | Accomplishment | Evidence boundary |
+| Area | Evidence on `main` | Open question |
 | --- | --- | --- |
-| Bootstrap stack | [Entry capture (#133)](https://github.com/bit-foundry-labs/embers-kernel/pull/133) and [pool exclusion (#134)](https://github.com/bit-foundry-labs/embers-kernel/pull/134) matched the 16 observed frames to bootloader-reclaimable memory outside the original pool on both QEMU profiles | Opt-in snapshots under inherited mappings. The [lifetime model (#132)](https://github.com/bit-foundry-labs/embers-kernel/pull/132) assumes a complete list of consumers. |
-| Live paging observations | GDT, IDT, TSS and IST1 mapping observations in paused QEMU ([#80](https://github.com/bit-foundry-labs/embers-kernel/pull/80)) | Inherited mappings only; not a page-table transition or independent security review |
-| Physical-frame accounting | Bounded Kani checks of allocation invariants and shared registry/ledger accounting ([#105](https://github.com/bit-foundry-labs/embers-kernel/pull/105), [#123](https://github.com/bit-foundry-labs/embers-kernel/pull/123)) | Host verification under finite harness assumptions |
-| Boot admission | Concurrent host test of the production one-shot boot permit ([#124](https://github.com/bit-foundry-labs/embers-kernel/pull/124)) | Sampled schedules, not a weak-memory proof |
-| Paging failure cases | Staged-entry failures, inherited-frame collision checks and synthetic dual-root IST1 mapping checks ([#102](https://github.com/bit-foundry-labs/embers-kernel/pull/102), [#108](https://github.com/bit-foundry-labs/embers-kernel/pull/108), [#125](https://github.com/bit-foundry-labs/embers-kernel/pull/125)) | Host tests, not live root replacement |
-| Frame lifetime | Fail-closed lifetime requirements and stale CPU acknowledgment tests ([#109](https://github.com/bit-foundry-labs/embers-kernel/pull/109), [#122](https://github.com/bit-foundry-labs/embers-kernel/pull/122)) | Abstract evidence gates; no safe hardware reclamation established |
-| Capability protocols | TLA+ mutation checks for revocation guards and Rust stale-handle/delegation experiments ([#111](https://github.com/bit-foundry-labs/embers-kernel/pull/111), [#113](https://github.com/bit-foundry-labs/embers-kernel/pull/113)) | Finite models, not kernel-enforced capabilities |
-| Rust validation tooling | Dependency-free ELF program-header parser pilot ([#118](https://github.com/bit-foundry-labs/embers-kernel/pull/118)) | Host tooling; existing validators remain |
-| Deterministic scheduling | Round-robin and FCFS baselines, bounded recommendation streaks and finite waiting observations ([#119](https://github.com/bit-foundry-labs/embers-kernel/pull/119)) | Synthetic host workloads, not a runtime scheduler or general fairness proof |
+| Boot stack | [#133](https://github.com/bit-foundry-labs/embers-kernel/pull/133), [#134](https://github.com/bit-foundry-labs/embers-kernel/pull/134) and [#139](https://github.com/bit-foundry-labs/embers-kernel/pull/139) compare entry RSP with the CPU trace and check the minimum 64 KiB window against the boot memory map. | When does the last dependency on the old stack end? |
+| Exception handling | [#138](https://github.com/bit-foundry-labs/embers-kernel/pull/138) checks the double-fault route to IST1. [#140](https://github.com/bit-foundry-labs/embers-kernel/pull/140) tests the descriptor guard. [#141](https://github.com/bit-foundry-labs/embers-kernel/pull/141) clears inherited FS and GS selectors when installing the GDT. | Would every required descriptor, handler and stack survive a page-table switch? |
+| Capture integrity | [#147](https://github.com/bit-foundry-labs/embers-kernel/pull/147) tests all 512 identity bits on the host. Each live boot rejected 24 identity changes and three incorrect final frames. | How can the serial log be tied to the same boot as the CPU snapshot? |
 
-**M06 remains blocked on mapping lifetime and ownership.** The merged [inventory checks (#126)](https://github.com/bit-foundry-labs/embers-kernel/pull/126) reject mixed-boot records, and the [descriptor checker (#131)](https://github.com/bit-foundry-labs/embers-kernel/pull/131) compares the packaged kernel with the build. The complete two-root inventory is still synthetic. See [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) for the remaining requirements.
+### Research you can run on a host
+
+| Area | What the tests cover | Limits |
+| --- | --- | --- |
+| Frame accounting and lifetime | Bounded allocation checks ([#105](https://github.com/bit-foundry-labs/embers-kernel/pull/105), [#123](https://github.com/bit-foundry-labs/embers-kernel/pull/123)), concurrent boot permit tests ([#124](https://github.com/bit-foundry-labs/embers-kernel/pull/124)) and stale acknowledgments ([#122](https://github.com/bit-foundry-labs/embers-kernel/pull/122)) | Selected schedules and finite models cannot establish safe physical reuse. |
+| Paging | Staged failures ([#102](https://github.com/bit-foundry-labs/embers-kernel/pull/102)), frame collisions ([#108](https://github.com/bit-foundry-labs/embers-kernel/pull/108)), synthetic two-root checks ([#125](https://github.com/bit-foundry-labs/embers-kernel/pull/125), [#126](https://github.com/bit-foundry-labs/embers-kernel/pull/126)) and an ELF parser ([#118](https://github.com/bit-foundry-labs/embers-kernel/pull/118)) | The replacement root is still synthetic. |
+| Delegation and revocation | [#146](https://github.com/bit-foundry-labs/embers-kernel/pull/146) tests charges that invalidate old budget observations and retirement after slot reuse. [#143](https://github.com/bit-foundry-labs/embers-kernel/pull/143) models when two memory regions can be released independently. | These models assume specific ordering and ownership rules. The kernel does not yet enforce capabilities. |
+| Scheduling | [#130](https://github.com/bit-foundry-labs/embers-kernel/pull/130) compares 18,954 completion cases and 46,656 budgeted dispatch runs against reference results. | The dispatch comparison fully funds every job. Partial funding and forced fallback remain outside that comparison. |
+
+**Still ahead** are kernel-owned page tables, user-mode isolation, system calls, IPC, runtime capability enforcement, multitasking and safe reclamation of memory used by devices. The frame ledger’s symbolic owner IDs cannot authenticate a process.
 
 ## Boot Embers in headless QEMU
 
-**Development emulator only. Do not boot on physical hardware.** On Ubuntu or WSL2 Ubuntu, install Rust via [rustup](https://rustup.rs) and then:
+**Development emulator only. Do not boot on physical hardware.** On Ubuntu or WSL2 Ubuntu, install Git and [rustup](https://rustup.rs) first.
 
 ```bash
 git clone https://github.com/bit-foundry-labs/embers-kernel.git
@@ -109,24 +118,29 @@ qemu-system-x86_64 -cpu max -m 256M -cdrom build/embers-rust.iso \
   -display none -serial stdio -monitor none -no-reboot
 ```
 
-The serial log should contain `READY: Embers Rust no_std entry reached.`. The intentionally halted kernel keeps QEMU running; stop the emulator with Ctrl+C. The measured emulator baseline is documented in [the Rust boot notes](rust-kernel/README.md): `-cpu max` is retained as a control profile and `qemu64` is the current minimum **tested emulator** model. This is not a minimum hardware requirement.
+The serial log should contain `READY: Embers Rust no_std entry reached.`. The kernel halts intentionally. Press Ctrl+C to stop QEMU. The measured emulator baseline is documented in [the Rust boot notes](rust-kernel/README.md): `-cpu max` is retained as a control profile and `qemu64` is the current minimum **tested emulator** model. This is not a minimum hardware requirement.
 
-Run the pure-Rust memory and ownership tests independently of QEMU:
+These Rust memory and ownership tests run without QEMU.
 
 ```bash
 make rust-memory-test
 make rust-ledger-test
 ```
 
-For the four-mode exception smoke test, see [M03 exception instructions](rust-kernel/M03_EXCEPTIONS.md); for allocation and ownership semantics see [M04](rust-kernel/M04_PHYSICAL_MEMORY.md) and [M05](rust-kernel/M05_FRAME_LEDGER.md). The [CI workflows](.github/workflows/) run these against supported development-emulator configurations.
+For the exception smoke tests, see [M03 exception instructions](rust-kernel/M03_EXCEPTIONS.md); for allocation and ownership semantics see [M04](rust-kernel/M04_PHYSICAL_MEMORY.md) and [M05](rust-kernel/M05_FRAME_LEDGER.md). The [CI workflows](.github/workflows/) run these against supported development-emulator configurations.
 
 The earlier C prototype remains accessible as [historical PR #2](https://github.com/bit-foundry-labs/embers-kernel/pull/2). It is **not** required to build or execute the Rust kernel.
 
-For the host-only policy experiment now on `main`, run `cargo test` in `experiments/rust-policy-guard`. [PR #6](https://github.com/bit-foundry-labs/embers-kernel/pull/6) records its development. This experiment does not execute a privileged Rust kernel.
+To run the host research tests from the repository root, use a Rust toolchain with Cargo installed.
+
+```bash
+cargo test --offline --manifest-path experiments/rust-policy-guard/Cargo.toml
+cargo test --offline --manifest-path experiments/scheduler-baseline/Cargo.toml --test dispatch_oracle
+```
 
 ## Learn by contributing
 
-**First task · Trace one boot step in your browser.** Open [main.rs](rust-kernel/src/main.rs), find `kernel_entry`, then follow `check_boot_memory` into [boot_memory.rs](rust-kernel/src/boot_memory.rs). Where does Embers copy a Limine memory-map entry into a Rust value? Link the line and explain which values Embers can read later without following the bootloader’s pointer again.
+**First task · Trace one boot step in your browser.** Open [main.rs](rust-kernel/src/main.rs), find `kernel_entry`, then find `check_boot_memory` in the same file. Follow its call to `initial_frame_pool` in [boot_memory.rs](rust-kernel/src/boot_memory.rs). Where does Embers copy a Limine memory-map entry into a Rust value? Link the line and explain which values Embers can read later without following the bootloader’s pointer again.
 
 Share your answer on [#89](https://github.com/bit-foundry-labs/embers-kernel/issues/89). `archweave` volunteered to lead the boot map, so coordinate there before starting a separate document. The [Learning Lab](docs/learning/README.md) has more exercises on memory ownership and unsafe Rust.
 
