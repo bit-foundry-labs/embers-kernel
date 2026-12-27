@@ -31,3 +31,5 @@ jobs:
         run: TLA_DOWNLOAD=1 bash research/darh/check_concurrent.sh
       - name: Check integrated review protocol with pinned TLC
         run: TLA_DOWNLOAD=1 bash research/darh/check_integrated.sh
+      - name: Check M06 synthetic inventory binding and overlap controls
+        run: python3 research/darh/m06_inventory_reference.py
