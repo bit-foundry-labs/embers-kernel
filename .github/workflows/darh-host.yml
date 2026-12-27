@@ -27,3 +27,5 @@ jobs:
         run: rustfmt --edition=2021 --check research/darh/frame_reference.rs
       - name: Check bounded publication protocol with pinned TLC
         run: TLA_DOWNLOAD=1 bash research/darh/check_publication.sh
+      - name: Check bounded concurrent borrower protocol with pinned TLC
+        run: TLA_DOWNLOAD=1 bash research/darh/check_concurrent.sh
