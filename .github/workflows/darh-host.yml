@@ -1,0 +1,27 @@
+name: DARH host reference cross-check
+
+on:
+  pull_request:
+    paths:
+      - "research/darh/**"
+      - ".github/workflows/darh-host.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  darh-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Provision pinned host Rust toolchain
+        run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt
+      - name: Replay exact Python and Rust decisions
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+        run: sh research/darh/run_crosscheck.sh
+      - name: Check standalone Rust formatting
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+        run: rustfmt --edition=2021 --check research/darh/frame_reference.rs
