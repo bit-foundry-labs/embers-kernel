@@ -106,6 +106,20 @@ impl Sequenced {
         })
     }
 
+    /// Charge the grant's own balance. That changes what observers saw, so it
+    /// advances the version just as a commit does.
+    fn charge(&mut self, handle: Handle, owner: u32, budget: Budget) -> Result<(), Error> {
+        self.checked_grant(handle, owner)?;
+        let next_version = self.versions[handle.slot.0]
+            .checked_add(1)
+            .ok_or(Error::CounterExhausted)?;
+        self.table
+            .charge(handle.slot, owner, budget)
+            .map_err(Error::Grant)?;
+        self.versions[handle.slot.0] = next_version;
+        Ok(())
+    }
+
     /// Test-fixture retirement requires a leaf grant with no live children,
     /// and assumes all external use has already ended. This is NOT revocation,
     /// verified quiescence, or safe reclaim. Parent links are unversioned
@@ -420,6 +434,94 @@ fn exhausted_parent_version_rejects_retirement_without_mutation() {
     let before = model.clone();
     assert_eq!(
         model.retire_for_fixture(child, 2),
+        Err(Error::CounterExhausted)
+    );
+    assert_eq!(model, before);
+}
+
+#[test]
+fn a_child_in_a_lower_slot_still_blocks_retirement() {
+    let mut model = Sequenced::new();
+    let root = Sequenced::root();
+    let rights = Rights::CPU | Rights::DELEGATE;
+    let budget = Budget::new(2, 0);
+    let first = model
+        .commit(model.observe(root, 1).unwrap(), 2, rights, budget)
+        .unwrap();
+    let parent = model
+        .commit(model.observe(root, 1).unwrap(), 3, rights, budget)
+        .unwrap();
+    model.retire_for_fixture(first, 2).unwrap();
+    // The child takes the freed slot, which comes before its parent's.
+    let child = model
+        .commit(model.observe(parent, 3).unwrap(), 4, rights, budget)
+        .unwrap();
+    assert!(child.slot.0 < parent.slot.0);
+    let before = model.clone();
+    assert_eq!(
+        model.retire_for_fixture(parent, 3),
+        Err(Error::LiveChildren)
+    );
+    assert_eq!(model, before);
+}
+
+#[test]
+fn stale_handles_and_other_owners_cannot_retire_a_grant() {
+    let mut model = Sequenced::new();
+    let root = Sequenced::root();
+    let budget = Budget::new(1, 0);
+    let old = model
+        .commit(model.observe(root, 1).unwrap(), 2, Rights::CPU, budget)
+        .unwrap();
+    model.retire_for_fixture(old, 2).unwrap();
+    let reused = model
+        .commit(model.observe(root, 1).unwrap(), 2, Rights::CPU, budget)
+        .unwrap();
+    assert_eq!(reused.slot, old.slot);
+    // Same slot and same owner: only the generation protects the new grant.
+    let before = model.clone();
+    assert_eq!(model.retire_for_fixture(old, 2), Err(Error::StaleHandle));
+    assert_eq!(model, before);
+    assert_eq!(
+        model.retire_for_fixture(reused, 3),
+        Err(Error::Grant(Denied::WrongOwner))
+    );
+    assert_eq!(model, before);
+}
+
+#[test]
+fn charging_a_parent_makes_older_observations_stale() {
+    let mut model = Sequenced::new();
+    let root = Sequenced::root();
+    let snapshot = model.observe(root, 1).unwrap();
+    model.charge(root, 1, Budget::new(5, 0)).unwrap();
+    assert_eq!(model.versions[root.slot.0], snapshot.version + 1);
+    assert_eq!(
+        model.checked_grant(root, 1).unwrap().remaining,
+        Budget::new(3, 8)
+    );
+    let before = model.clone();
+    // Three ticks still fit, but the balance is no longer the one observed.
+    assert_eq!(
+        model.commit(snapshot, 2, Rights::CPU, Budget::new(3, 0)),
+        Err(Error::StaleObservation)
+    );
+    // A rejected charge changes nothing, including the version.
+    assert_eq!(
+        model.charge(root, 1, Budget::new(4, 0)),
+        Err(Error::Grant(Denied::BudgetExhausted))
+    );
+    assert_eq!(model, before);
+}
+
+#[test]
+fn exhausted_version_rejects_charge_before_debit() {
+    let mut model = Sequenced::new();
+    let root = Sequenced::root();
+    model.versions[root.slot.0] = u8::MAX;
+    let before = model.clone();
+    assert_eq!(
+        model.charge(root, 1, Budget::new(1, 0)),
         Err(Error::CounterExhausted)
     );
     assert_eq!(model, before);
