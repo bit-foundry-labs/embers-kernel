@@ -121,6 +121,10 @@ jobs:
             --cpu "${{ matrix.cpu_model }}" \
             --iso build/embers-rust.iso \
             --elf rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel
+          python3 scripts/check_active_pte_qmp.py --ovmf /usr/share/ovmf/OVMF.fd \
+            --cpu "${{ matrix.cpu_model }}" \
+            --iso build/embers-rust.iso \
+            --elf rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel
       - name: Verify boot frame HHDM backing with read-only paused QEMU
         shell: bash
         run: |
@@ -162,6 +166,11 @@ jobs:
           set -euo pipefail
           # Previous step built the feature ISO and its matching ELF.
           python3 scripts/check_active_pte_qmp.py \
+            --cpu "${{ matrix.cpu_model }}" \
+            --iso build/embers-rust.iso \
+            --elf rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel \
+            --feature-stack
+          python3 scripts/check_active_pte_qmp.py --ovmf /usr/share/ovmf/OVMF.fd \
             --cpu "${{ matrix.cpu_model }}" \
             --iso build/embers-rust.iso \
             --elf rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel \

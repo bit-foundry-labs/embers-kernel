@@ -2,8 +2,9 @@
 # CI-only QEMU dependency provisioning. Never silently skip emulator tests.
 set -euo pipefail
 
-if command -v qemu-system-x86_64 >/dev/null && command -v xorriso >/dev/null; then
-  echo "QEMU and xorriso are already installed."
+if command -v qemu-system-x86_64 >/dev/null && command -v xorriso >/dev/null &&
+    [[ -r /usr/share/ovmf/OVMF.fd ]]; then
+  echo "QEMU, xorriso and OVMF are already installed."
   exit 0
 fi
 
@@ -16,7 +17,7 @@ install_packages() {
     -o Acquire::Retries=2 \
     -o Acquire::http::Timeout=25 \
     -o Acquire::https::Timeout=25 \
-    qemu-system-x86 xorriso || return 1
+    qemu-system-x86 xorriso ovmf || return 1
 }
 
 if ! install_packages; then

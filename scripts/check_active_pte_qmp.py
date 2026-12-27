@@ -2,7 +2,7 @@
 """Inspect inherited ELF and opt-in stack mappings via paused QEMU QMP reads.
 
 The monitor never dereferences guessed guest pointers or modifies page tables.
-Only present 4 KiB leaf chains are supported; unsupported formats fail closed.
+ELF leaves must be 4 KiB; inherited stack walks also accept 2 MiB leaves.
 QEMU observation is not a formal hardware proof or DMA isolation evidence.
 """
 
@@ -98,7 +98,7 @@ def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physica
         check(rsp % 8 == 0 and base + 8 <= rsp <= entry, "RSP outside minimum stack")
     pages = set()
     for va in segment_probe_points({"vaddr": base, "memsz": top - base}):
-        physical, chain = walk_4k_only(root, va, read_word, physical_bits)
+        physical, chain = walk_4k_only(root, va, read_word, physical_bits, allow_stack_2m=True)
         check(physical == va - offset, "bootstrap frame differs from HHDM candidate")
         check(all(pte & 2 for pte in chain) and not all(pte & 4 for pte in chain),
               "bootstrap window requires supervisor writable mappings")
@@ -126,7 +126,7 @@ def inspect_bsp_stack_samples(early_rsp: int, live_rsp: int,
         check(canonical_48(rsp - 8), f"{name} RSP underflowed into canonical hole")
         frames = set()
         for va in (rsp - 8, rsp - 1):
-            phys, chain = walk_4k_only(root, va, read_word, physical_bits)
+            phys, chain = walk_4k_only(root, va, read_word, physical_bits, allow_stack_2m=True)
             check(phys < PHYSICAL_RAM,
                   f"{name} RSP translation exceeds observed QEMU RAM")
             check(all(bool(entry & 2) for entry in chain),
@@ -145,7 +145,7 @@ def xp_word(text: str) -> int:
 
 
 def walk_4k_only(root: int, va: int, read_word,
-                 physical_bits: int) -> tuple[int, list[int]]:
+                 physical_bits: int, *, allow_stack_2m: bool = False) -> tuple[int, list[int]]:
     """Walk one 48-bit VA; reject out-of-width physical fields at each level.
 
     Width comes from the checked CPU preflight. This is selected-field
@@ -169,6 +169,14 @@ def walk_4k_only(root: int, va: int, read_word,
         frame_field = value & FRAME_MASK
         check(frame_field >> physical_bits == 0,
               "reserved physical-address bits in present page-table entry")
+        if shift == 21 and value & (1 << 7) and allow_stack_2m:
+            size = 1 << 21
+            # Bit 12 is PAT, while bits 20:13 must be zero in a 2 MiB leaf.
+            check(frame_field & (size - 1) & ~(1 << 12) == 0,
+                  "reserved low physical-address bits in huge PTE")
+            physical = (frame_field & ~(size - 1)) + (va & (size - 1))
+            check(physical < PHYSICAL_RAM, "huge leaf outside observed QEMU RAM")
+            return physical, entries + [value]
         if shift > 12:
             check(value & (1 << 7) == 0, "unsupported large-page entry")
         entries.append(value)
@@ -402,7 +410,7 @@ def check_capture_controls(checker, expected, rows, previous):
             verify_capture(checker, expected, mixed, 2, f"LOAD {i} previous boot")
 
 
-def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
+def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False, ovmf: Path | None = None) -> None:
     check(cpu in ("qemu64", "max"), "unsupported QEMU CPU profile")
     image = elf.read_bytes()
     loads = parse_loads(image)
@@ -426,7 +434,7 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
         for _ in range(2):
             boot = uuid.uuid4()
             expected, rows = capture_once(cpu, disk, loads, feature_stack, boot, digest,
-                                          hashlib.sha256(packaged).digest(), entry_point)
+                                          hashlib.sha256(packaged).digest(), entry_point, ovmf)
             check_capture_controls(checker, expected, rows, previous)
             previous = rows
         print(f"PASS: {cpu} inherited LOADs matched twice; whole and three single-LOAD replays rejected")
@@ -434,7 +442,7 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
         print("  Partial evidence only. No replacement root or transition approval.")
 
 
-def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point):
+def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point, ovmf):
     with tempfile.TemporaryDirectory(prefix="embers-pte-") as directory:
         location = Path(directory)
         # The per-run file separates serial logs, but the guest prints no UUID.
@@ -444,16 +452,18 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
         entry_log = location / "entry.log"
         # QEMU logs the CPU state once, before the first kernel instruction runs.
         trace = ["-d", "cpu,exec", "-dfilter", f"{entry_point:#x}+1", "-D", str(entry_log)]
+        firmware = ["-bios", str(ovmf.resolve(strict=True))] if ovmf else []
         process = subprocess.Popen([
             "qemu-system-x86_64", "-uuid", str(boot), "-cpu", cpu, "-m", "256M",
-            "-cdrom", str(iso.resolve()), "-display", "none",
+            *firmware, "-net", "none", "-cdrom", str(iso.resolve()), "-display", "none",
             "-serial", f"file:{serial}", "-monitor", "none",
             "-qmp", f"unix:{qmp_path},server=on,wait=off",
             "-no-reboot", "-no-shutdown", *(trace if feature_stack else []),
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         monitor = None
         try:
-            deadline = time.monotonic() + 15
+            timeout = 60 if ovmf else 15
+            deadline = time.monotonic() + timeout
             text = ""
             while time.monotonic() < deadline:
                 check(process.poll() is None, "QEMU exited before READY")
@@ -463,7 +473,7 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                         break
                 time.sleep(0.05)
             else:
-                raise ValueError("QEMU did not report READY in 15 seconds")
+                raise ValueError(f"QEMU did not report READY in {timeout} seconds")
             observed = serial_cr3(text)
             early_rsp = serial_bsp_rsp(text) if not feature_stack else None
             physical_bits = validate_paging_snapshot(text)
@@ -498,7 +508,7 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                 root, loads[0]["vaddr"], read_word, physical_bits)
             print(f"PASS: paused {cpu} QEMU PT_LOAD page coverage matches Limine candidates")
             print(f"  MAXPHYADDR={physical_bits}; {mutation_checks} observed PTE mutations rejected (host-only)")
-            print(f"  inherited CR3=0x{current:016x}; 4 KiB leaves only")
+            print(f"  inherited CR3=0x{current:016x}; ELF leaves 4 KiB only; inherited stack leaves 4 KiB or 2 MiB")
             for result in results:
                 raw_rights = ", ".join(
                     f"RW-chain={rw},NX-bit-seen={nx}"
@@ -529,6 +539,12 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                 )
                 print(f"PASS: feature-only stack 4 pages/8 endpoints mapped in {cpu}")
                 print(f"  BSS stack VA=0x{stack_base:016x}; observed PTE bits: {rights}")
+            # Report the actual inherited leaf, independently of the BSS stack.
+            _, chain = walk_4k_only(root, serial_bsp_rsp(text) - 8, read_word,
+                                    physical_bits, allow_stack_2m=True)
+            leaf = "2 MiB" if len(chain) == 3 else "4 KiB"
+            firmware_name = "OVMF" if ovmf else "BIOS"
+            print(f"  {firmware_name} {cpu} feature_stack={feature_stack} early BSP RSP-8 leaf={leaf}")
             print("  QEMU host observation, NOT verified effective permissions or ownership")
             # Controller expectations use the build ELF and serial-derived candidates.
             # The observation uses the ISO digest, QMP UUID, CR3 and walked frames.
@@ -801,7 +817,37 @@ def self_test() -> None:
     large_page[0x3000 + indices[2] * 8] |= 1 << 7
     rejected(lambda: inspect_bsp_stack_samples(
         early_rsp, paused_rsp, root, large_page.__getitem__, 40),
-        "unsupported large-page entry")
+        "reserved low physical-address bits")
+
+    # A valid huge leaf may have PAT set and must not read a fourth-level table.
+    huge = {0x1800: 0x2003, 0x2000: 0x3003, 0x3000: 0x1083,
+            entry - direct: 0}
+    check(probe(words=huge) == (entry, start, 17), "wrong huge stack coverage")
+    check(inspect_bsp_stack_samples(entry - 32, entry, root, huge.__getitem__, 40)
+          == {"early": (entry - 40 - direct) & ~(PAGE - 1),
+              "paused": (entry - 8 - direct) & ~(PAGE - 1)}, "wrong huge RSP backing")
+    rejected(lambda: walk_4k_only(root, start, huge.__getitem__, 40),
+             "unsupported large-page entry")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | PHYSICAL_RAM}),
+             "huge leaf outside observed QEMU RAM")
+    rejected(lambda: probe(words={**huge, 0x2000: huge[0x2000] & ~2}),
+             "supervisor writable")
+    rejected(lambda: probe(words={key: value | 4 for key, value in huge.items()
+                                  if key != entry - direct}),
+             "supervisor writable")
+    for bit in range(13, 21):
+        rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | (1 << bit)}),
+                 "reserved low physical-address bits")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | (1 << 40)}),
+             "reserved physical-address bits")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | (1 << 21)}),
+             "HHDM candidate")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] & ~2}),
+             "supervisor writable")
+    rejected(lambda: probe(words={**huge, 0x2000: 0x83}),
+             "unsupported large-page entry")
+    rejected(lambda: probe(words={**huge, 0x1800: 0x2083}),
+             "unsupported large-page entry")
 
     # Out-of-width address bits must fail at every level *before* masking.
     assert test_mutated_captured_entries(root, va, cells.__getitem__, 40) == 4
@@ -827,18 +873,19 @@ if __name__ == "__main__":
     args.add_argument("--feature-stack", action="store_true",
                       help="inspect separately built transition-stack feature ELF")
     args.add_argument("--cpu", choices=("qemu64", "max"))
+    args.add_argument("--ovmf", type=Path, help="boot with a combined OVMF firmware image")
     args.add_argument("--iso", type=Path)
     args.add_argument("--elf", type=Path)
     parsed = args.parse_args()
     try:
         if parsed.self_test:
             check(parsed.cpu is None and parsed.iso is None and parsed.elf is None
-                  and not parsed.feature_stack,
+                  and not parsed.feature_stack and parsed.ovmf is None,
                   "self-test takes no QEMU arguments")
             self_test()
         else:
             check(parsed.cpu and parsed.iso and parsed.elf,
                   "live mode needs --cpu, --iso and --elf")
-            run(parsed.cpu, parsed.iso, parsed.elf, parsed.feature_stack)
+            run(parsed.cpu, parsed.iso, parsed.elf, parsed.feature_stack, parsed.ovmf)
     except (OSError, ValueError, KeyError, TimeoutError) as error:
         raise SystemExit(f"FAIL: {error}") from error
