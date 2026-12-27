@@ -40,7 +40,7 @@ Edit(new) ==
     /\ deps' = new
     /\ revision' = revision + 1
     /\ published' = IF Policy = "noInvalidate" THEN published ELSE -1
-    /\ invalidated' = invalidated \/ (published # -1 /\ Policy # "noInvalidate")
+    /\ invalidated' = (invalidated \/ (published # -1 /\ Policy # "noInvalidate"))
     /\ UNCHANGED <<target, sample>>
 
 Change ==
