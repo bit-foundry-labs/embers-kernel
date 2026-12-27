@@ -378,11 +378,14 @@ def check_capture_controls(checker, expected, rows, previous):
     check(len(rows) == 3, "expected exactly three LOAD records")
     verify_capture(checker, expected, rows, 0, "current boot")
     for i, row in enumerate(rows):
-        for field, offset in (("digest", 0), ("boot", 32), ("sample", 48), ("root", 56)):
-            mixed = list(rows)
-            mixed[i] = bytearray(row)
-            mixed[i][offset] ^= 1
-            verify_capture(checker, expected, mixed, 2, f"LOAD {i} changed {field}")
+        # First and last byte, so a parser that reads part of a field fails too.
+        for field, offsets in (("digest", (0, 31)), ("boot", (32, 47)),
+                               ("sample", (48, 55)), ("root", (56, 63))):
+            for offset in offsets:
+                mixed = list(rows)
+                mixed[i] = bytearray(row)
+                mixed[i][offset] ^= 1
+                verify_capture(checker, expected, mixed, 2, f"LOAD {i} changed {field} at byte {offset}")
 
         # The final u64 is the last physical frame. Preserve alignment and
         # all identity fields so only the backing comparison can reject it.
@@ -427,13 +430,15 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
             check_capture_controls(checker, expected, rows, previous)
             previous = rows
         print(f"PASS: {cpu} inherited LOADs matched twice; whole and three single-LOAD replays rejected")
-        print("  Each boot rejected 12 identity changes and three incorrect final frames")
+        print("  Each boot rejected 24 identity changes and three incorrect final frames")
         print("  Partial evidence only. No replacement root or transition approval.")
 
 
 def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point):
     with tempfile.TemporaryDirectory(prefix="embers-pte-") as directory:
         location = Path(directory)
+        # The per-run file separates serial logs, but the guest prints no UUID.
+        # Matching CR3 values alone cannot detect a substituted same-layout log.
         serial = location / "serial.log"
         qmp_path = location / "qmp.sock"
         entry_log = location / "entry.log"
