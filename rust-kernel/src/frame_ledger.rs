@@ -134,6 +134,19 @@ impl<const N: usize> FrameLedger<N> {
         Ok(())
     }
 
+    /// Read-only diagnostic of the actual slot, not an access token.
+    /// Quarantined slots no longer carry an active owner.
+    #[cfg(feature = "boot-ownership-smoke")]
+    pub fn smoke_slot(&self, index: usize) -> Option<(u64, u64, &'static str, u32)> {
+        let slot = self.slots.get(index)?;
+        let (status, owner) = match slot.state {
+            SlotState::Available => ("available", 0),
+            SlotState::Owned(owner) => ("owned", owner.0),
+            SlotState::Quarantined => ("quarantined", 0),
+        };
+        Some((slot.physical, slot.generation, status, owner))
+    }
+
     pub fn available_count(&self) -> usize {
         self.slots
             .iter()

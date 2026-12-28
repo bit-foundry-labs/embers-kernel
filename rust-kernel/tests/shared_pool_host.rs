@@ -40,6 +40,28 @@ fn boot_record() -> FrameReservation {
 }
 
 #[test]
+fn smoke_observation_reflects_actual_slots_before_and_after_quarantine() {
+    let mut allocator = boot(16);
+    let mut ledger = FrameLedger::<8>::from_pool(allocator.pool_mut()).unwrap();
+    let owner = OwnerId::new(2).unwrap();
+    let first = ledger.acquire(owner).unwrap();
+    assert_eq!(
+        ledger.smoke_slot(0),
+        Some((BASE + 2 * PAGE_BYTES, 1, "owned", 2))
+    );
+    ledger.quarantine(first, owner).unwrap();
+    assert_eq!(
+        ledger.smoke_slot(0),
+        Some((BASE + 2 * PAGE_BYTES, 1, "quarantined", 0))
+    );
+    assert_eq!(
+        ledger.smoke_slot(7),
+        Some((BASE + 9 * PAGE_BYTES, 0, "available", 0))
+    );
+    assert_eq!(ledger.smoke_slot(8), None);
+}
+
+#[test]
 fn every_quarantine_subset_preserves_the_shared_pool_partition() {
     let owner = OwnerId::new(2).unwrap();
     for mask in 0..=u8::MAX {
