@@ -184,5 +184,9 @@ It executes verified source bytes directly, avoiding stale bytecode.
 This separate replay is not in the #150 workflow because #149 is not merged.
 No production source, PR #149 or Section D was changed.
 
-Next: consolidate exact-head evidence and the hands-on checklist, retaining
-all outstanding review and environment-dependent prerequisites.
+Next: finish A/B exact-image evidence and capacity assessment before C.
+See [release stack audit](M06_RELEASE_STACK_AUDIT.md) for verified CI counts,
+source lifetime/call-path review, proposed conservative margin, and the
+new research-only release ELF evidence collection job. Exact binary
+analysis, independently sourced full inherited inventory, same-launch
+provenance and later hands-on checklist remain open.

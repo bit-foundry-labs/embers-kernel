@@ -40,3 +40,75 @@ jobs:
           python3 scripts/check_reserved_frame_hhdm_qmp.py --self-test
           python3 scripts/check_paging_snapshot.py --self-test
           python3 scripts/check_elf_loads.py --self-test
+
+  # Review-only evidence collection; not a capacity gate or boot test.
+  m06-release-evidence:
+    if: github.event.pull_request.number == 150
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [research-head, probe-149]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.source == 'probe-149' && '6a609415c47c6e62cf40ef5febd11963652b3328' || github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Provision exact kernel toolchain
+        run: rustup toolchain install 1.90.0 --profile minimal --component clippy --component rustfmt --target x86_64-unknown-none
+      - name: Preserve unmodified release ELFs and static evidence
+        shell: bash
+        env:
+          SOURCE_KIND: ${{ matrix.source }}
+          EXPECTED_HEAD: ${{ matrix.source == 'probe-149' && '6a609415c47c6e62cf40ef5febd11963652b3328' || github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          export LC_ALL=C
+          output="$PWD/build/m06-release-evidence"
+          mkdir -p "$output"
+          {
+            printf 'source=%s\ncommit=%s\n' "$SOURCE_KIND" "$EXPECTED_HEAD"
+            git rev-parse HEAD^{tree}
+            (cd rust-kernel && rustc -vV && cargo -V && rustc --print cfg --target x86_64-unknown-none)
+            objdump --version
+            sha256sum rust-kernel/Cargo.toml rust-kernel/.cargo/config.toml rust-kernel/rust-toolchain.toml linker.ld scripts/make_iso.sh
+          } | tee "$output/build-identity.txt"
+          profiles=(default transition-stack-smoke)
+          if [[ "$SOURCE_KIND" == research-head ]]; then
+            profiles+=(descriptor-evidence fault-ud fault-pf fault-df fault-ro-write fault-nx-exec)
+          fi
+          for profile in "${profiles[@]}"; do
+            dest="$output/$profile"
+            mkdir "$dest"
+            features=""
+            if [[ "$profile" != default ]]; then features="--features $profile"; fi
+            printf 'make rust-check RUST_FEATURES=%s\n' "$features" | tee "$dest/command.txt"
+            make rust-check RUST_FEATURES="$features"
+            cp rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel "$dest/kernel.elf"
+            (
+              cd "$dest"
+              sha256sum kernel.elf | tee ELF.SHA256
+              readelf -W -h -l -S -s kernel.elf > elf-layout.txt
+              nm -n -S -C kernel.elf > symbols.txt
+              objdump -d -C -M intel --no-show-raw-insn kernel.elf > disassembly.txt
+              grep -q '<kernel_entry>:' disassembly.txt
+              grep -q '<embers_report_exception>:' disassembly.txt
+              # Index for manual triage, not a stack-bound analyzer. Preserve
+              # the complete disassembly for jumps, spills, aliases and CFGs.
+              grep -E '^[[:xdigit:]]+ <.*>:|[[:space:]](call|push|pop|enter|leave|ret|retfq|sub[[:space:]]+rsp|add[[:space:]]+rsp|and[[:space:]]+rsp|lea[[:space:]]+rsp|mov[[:space:]]+rsp)([[:space:]]|$|,)' disassembly.txt > stack-review-index.txt
+              printf 'PROFILE %s: entry and fault-report excerpts (not a bound)\n' "$profile"
+              sed -n '/<kernel_entry>:/,+24p; /<embers_report_exception>:/,+24p' disassembly.txt
+            )
+          done
+          test -z "$(git status --porcelain --untracked-files=no)"
+          printf 'Collected %s release configurations; no ISO, QEMU or hardware run.\n' "${#profiles[@]}"
+      - name: Preserve exact ELF bytes and analysis inputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: m06-release-evidence-${{ matrix.source }}
+          path: build/m06-release-evidence/
+          if-no-files-found: error
+          retention-days: 14
