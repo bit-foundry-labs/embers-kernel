@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Offline interval audit of the pinned #150 default captures; never an authority.
+
+No QMP connection, guest reads/writes, synthesized candidate root or privileged
+instructions. Reconstruct a *conditional minimum* stack window from exact
+disassembly + two RSP observations; never infer total allocation or last use.
+"""
+import argparse
+import base64
+from collections import Counter
+import hashlib
+import json
+from pathlib import Path
+import re
+import struct
+import subprocess
+import tempfile
+import uuid
+import zipfile
+
+HEAD = "f494eee52f2c050ae96cbe3af784cb30813ad0e7"
+ELF = "80a96547350725d215f3e8fa28cbb8048012d5d38006496779980005771b86c3"
+ARCHIVES = {
+    "max-bios": "4f47cff9899a7d539d2ff7bed86b132bce5d7d62c582dd4354ffba2c5f73f6ee",
+    "qemu64-bios": "4ed0288c7245b81154337cbeb758cbd73be0a7350fa3e0afa8dfe84e759cd466",
+    "max-ovmf": "303fc9ff880122dbb2c2455a306ae9a73ab45c033b9c281e0281cd654d567055",
+    "qemu64-ovmf": "dde259c7754fdee7d4bb73ebc0f97e88427dfc9f6a905f3fac8aa322d00e332c",
+}
+PAGE, RAM, U64 = 4096, 256 << 20, 1 << 64
+ADDR = ((1 << 52) - 1) & -PAGE
+PREFIX = "m06-inherited-capture/"
+
+
+def demand(ok, why):
+    if not ok:
+        raise ValueError(why)
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def single(pattern, text):
+    matches = re.findall(pattern, text, re.M)
+    demand(len(matches) == 1, f"missing/duplicate {pattern}")
+    return matches[0]
+
+
+def overlap(a, b, c, d):
+    return max(a, c) < min(b, d)
+
+
+def decode(tables, root, bits, nxe):
+    """Independent iterative raw-table decoder (no collector imports)."""
+    demand(32 <= bits <= 52 and root in tables, "invalid root/width")
+    queue = [(root, 4, 0, (), True, True, False)]
+    seen, leaves, levels = set(), {}, {}
+    visits = 0
+    while queue:
+        pa, level, va, ancestors, rw, user, nx = queue.pop()
+        visits += 1
+        demand(visits <= 32768 and pa not in ancestors and pa in tables
+               and 0 < pa <= RAM-PAGE and pa % PAGE == 0, "bad table path")
+        demand(levels.setdefault(pa, level) == level, "cross-level reuse")
+        raw = tables[pa]
+        demand(len(raw) == PAGE, "bad table size")
+        seen.add(pa)
+        path = ancestors + (pa,)
+        shift = 12 + (level - 1) * 9
+        for index, (word,) in enumerate(struct.iter_unpack("<Q", raw)):
+            if not word & 1:
+                continue
+            field = word & ADDR
+            demand(field < 1 << bits and (nxe or word >> 63 == 0), "PTE width/NXE")
+            low = va + (index << shift)
+            new_rw = rw and bool(word & 2)
+            new_user = user and bool(word & 4)
+            new_nx = nx or bool(word & (1 << 63))
+            if level != 1 and not word & 128:
+                queue.append((field, level - 1, low, path, new_rw, new_user, new_nx))
+                continue
+            demand(level != 4, "PML4 PS")
+            size = 1 << shift
+            if level != 1:
+                demand(field & (size-1) & ~(1 << 12) == 0, "huge alignment")
+            physical = field & -size
+            canonical = low if low < 1 << 47 else low + U64 - (1 << 48)
+            row = (canonical, physical, size, new_rw, new_user, new_nx, word, path)
+            demand(canonical not in leaves and len(leaves) < 32768, "duplicate/leaf budget")
+            leaves[canonical] = row
+    demand(seen == set(tables), "extra unreachable table file")
+    return sorted(leaves.values())
+
+
+def report_leaves(report):
+    return sorted((x["va"], x["pa"], x["size"], x["rw"], x["user"], x["nx"],
+                   x["raw"], tuple(x["path"])) for x in report["leaves"])
+
+
+def by_va(leaves, va, length):
+    hits = [x for x in leaves if x[0] <= va and va+length <= x[0]+x[2]]
+    demand(len(hits) == 1, "missing/ambiguous complete interval translation")
+    return hits[0]
+
+
+def map_kind(regions, pa, length):
+    overlaps = [r for r in regions if overlap(pa, pa+length, r["base"], r["base"]+r["length"])]
+    return tuple(r["kind"] for r in overlaps
+                 if r["base"] <= pa and pa+length <= r["base"]+r["length"]) if len(overlaps) == 1 else ()
+
+
+def physical_aliases(leaves, pa, size):
+    return [(va+max(pa-phys, 0), rw, user, nx)
+            for va, phys, length, rw, user, nx, *_ in leaves
+            if overlap(pa, pa+size, phys, phys+length)]
+
+
+def exact_instructions(elf):
+    """Re-disassemble the exact pinned bytes; refuse if expected ABI differs."""
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "kernel.elf"
+        p.write_bytes(elf)
+        dis = subprocess.check_output(["objdump", "-d", "-C", "-M", "intel",
+                                      "--no-show-raw-insn", p], text=True)
+        syms = subprocess.check_output(["nm", "-n", "-S", "-C", p], text=True)
+    ins = {int(addr, 16): " ".join(op.split()) for addr, op in
+           re.findall(r"^([0-9a-f]+):\s+(.+)$", dis, re.M)}
+    expected = {
+        0xffffffff80000470: "push r15", 0xffffffff80000472: "push r14",
+        0xffffffff80000474: "push r13", 0xffffffff80000476: "push r12",
+        0xffffffff80000478: "push rbx", 0xffffffff80000479: "sub rsp,0xe40",
+        0xffffffff80000b04: "mov rbx,rsp",
+        0xffffffff80000ca0: "lea rdi,[rsp+0x20]",
+        0xffffffff80000ca5: "call ffffffff80000e20 <embers_rust_kernel::check_boot_memory>",
+        0xffffffff80000caa: "mov rdi,QWORD PTR [rsp+0x20]",
+        0xffffffff80000caf: "mov rsi,QWORD PTR [rsp+0xe38]",
+        0xffffffff80000cb7: "call ffffffff80000cc0 <embers_rust_kernel::run_kernel>",
+        0xffffffff80000cc0: "push rax",
+        0xffffffff80000d42: "cli", 0xffffffff80000d50: "hlt",
+        0xffffffff80000d51: "jmp ffffffff80000d50 <embers_rust_kernel::run_kernel+0x90>",
+    }
+    demand(all(ins.get(a) == x for a, x in expected.items()), "exact ABI instruction mismatch")
+    symbols = {}
+    for line in syms.splitlines():
+        cols = line.split(maxsplit=3)
+        if len(cols) == 4:
+            symbols[cols[3]] = (int(cols[0], 16), int(cols[1], 16))
+    return symbols
+
+
+def observe_window(leaves, report, regs, text, symbols):
+    def reg(name):
+        return int(single(r"\b"+name+r"=([0-9a-fA-F]+)\b", regs), 16)
+    demand(reg("RIP") == 0xffffffff80000d51 and "HLT=1" in regs, "not exact READY halt")
+    demand(reg("RFL") & (1 << 9) == 0 and "CPL=0" in regs, "unexpected CPU state")
+    paused = reg("RSP")
+    early = int(single(r"^PAGING: observed BSP RSP = (0x[0-9a-f]+)$", text), 16)
+    direct = int(single(r"^ADDRESS: HHDM offset = (0x[0-9a-f]+)$", text), 16)
+    demand(early == paused + 16 and reg("RBX") == early, "source/ABI RSP samples disagree")
+    # Exact path assumes intact control flow and balanced returning calls
+    # (see M06_RELEASE_CFG.md); the halt is not a trace of entry.
+    entry = paused + 5*8 + 0xe40 + 8 + 8
+    top = entry + 8
+    base = top - 65536
+    demand(top % PAGE == 0 and direct <= base < top < U64 and top-direct <= RAM,
+           "unsupported/minimum window alignment")
+    slot = (early+0x20, early+0xe40)
+    demand(slot[1]-slot[0] == 3616 and base <= slot[0] < slot[1] <= entry,
+           "aggregate return storage outside window")
+    map_ = report["boot_map"]
+    pool = report["initial_pool"]
+    table_frames = {p for row in leaves for p in row[-1]}
+    pages = []
+    for va in range(base, top, PAGE):
+        row = by_va(leaves, va, PAGE)
+        pa = row[1] + va-row[0]
+        demand(pa == va-direct and row[3] and not row[4], "stack backing/rights")
+        demand(map_kind(map_, pa, PAGE) == (5,), "stack page not uniquely complete kind 5")
+        demand(not overlap(pa, pa+PAGE, pool["base"], pool["end"]), "stack/pool overlap")
+        demand(pa not in table_frames, "stack/table frame overlap")
+        for name, intervals in report["roles"].items():
+            if name.endswith("-rsp-point"):
+                continue
+            demand(not any(overlap(pa, pa+PAGE, x["pa"], x["pa"]+x["size"]) for x in intervals),
+                   "stack/recorded static or loader role overlap")
+        aliases = physical_aliases(leaves, pa, PAGE)
+        pages.append((pa, row[2], len(aliases), row[5]))
+    demand(len(pages) == 16, "wrong minimum coverage")
+    for name in ("GDT", "IDT", "TSS"):
+        sym = symbols["embers_rust_kernel::arch::"+name]
+        pat = r"^"+name+r"=\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)" if name != "TSS" else r"^TR\s*=\s*[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)"
+        addr, limit = (int(x,16) for x in single(pat, regs))
+        demand((addr, limit+1) == sym, f"{name} register/ELF extent mismatch")
+    return {"inferred_top": hex(top), "minimum_physical": [hex(base-direct), hex(top-direct)],
+            "return_storage_physical": [hex(slot[0]-direct), hex(slot[1]-direct)],
+            "stack_pages": len(pages), "stack_leaf_sizes": sorted(set(p[1] for p in pages)),
+            "aliases_per_stack_page": sorted(set(p[2] for p in pages)),
+            "stack_nx_chain": sorted(set(p[3] for p in pages)),
+            "table_frames": len(table_frames),
+            "table_aliases_per_frame": sorted(set(len(physical_aliases(leaves, p, PAGE)) for p in table_frames)),
+            "table_kind5": sum(map_kind(map_, p, PAGE) == (5,) for p in table_frames),
+            "table_pool_overlap": sum(overlap(p, p+PAGE, pool["base"], pool["end"]) for p in table_frames)}
+
+
+def check_launch(z, label, symbols):
+    prefix = PREFIX + label + "/"
+    r = json.loads(z.read(prefix+"inventory.json"))
+    regs = z.read(prefix+"registers.txt").decode("ascii")
+    rawserial = z.read(prefix+"serial.bin")
+    text = rawserial.decode("ascii").replace("\r\n","\n")
+    timeline = [json.loads(x) for x in z.read(prefix+"qmp.jsonl").splitlines()]
+    demand([x["sequence"] for x in timeline] == list(range(1,len(timeline)+1)), "QMP order")
+    uuids = [x["result"]["UUID"] for x in timeline if x["execute"] == "query-uuid"]
+    demand(len(uuids) >= 3 and uuid.UUID(r["launch"]).int and set(uuids) == {r["launch"]}, "QMP UUID")
+    demand(b"".join(base64.b64decode(x["result"], validate=True) for x in timeline
+                    if x["execute"] == "ringbuf-read") == rawserial
+           and sha(rawserial) == r["serial_sha256"], "serial mismatch")
+    demand(all(x["result"] == regs for x in timeline if x["execute"] == "human-monitor-command")
+           and all(not x["result"]["running"] for x in timeline if x["execute"] == "query-status"),
+           "pause/register mismatch")
+    demand(int(single(r"\bCR3=([0-9a-fA-F]+)", regs),16) == r["cr3"] ==
+           int(single(r"^PAGING: inherited CR3 raw = (0x[0-9a-f]+)$",text),16), "CR3 mismatch")
+    table_prefix = prefix + "tables/"
+    tables = {int(Path(n).stem,16): z.read(n) for n in z.namelist()
+              if n.startswith(table_prefix) and n.endswith(".bin")}
+    nxe = bool(int(single(r"\bEFER=([0-9a-fA-F]+)", regs),16) & (1<<11))
+    leaves = decode(tables, r["cr3"] & ADDR, r["physical_bits"], nxe)
+    demand(leaves == report_leaves(r) and len(tables) == r["tables"], "recorded/raw leaf mismatch")
+    result = observe_window(leaves,r,regs,text,symbols)
+    # Audit every listed role's backing and physical aliases (not proof the role list is complete).
+    count = 0
+    for rows in r["roles"].values():
+        for x in rows:
+            leaf = by_va(leaves,x["va"],x["size"])
+            demand((leaf[1]+x["va"]-leaf[0],leaf[3],leaf[4],leaf[5]) ==
+                   (x["pa"],x["rw"],x["user"],x["nx"]), "role translation mismatch")
+            demand(sorted(a[0] for a in physical_aliases(leaves,x["pa"],x["size"])) ==
+                   sorted(x["aliases"]), "role alias mismatch")
+            count += 1
+    result["role_intervals"] = count
+    result["load_intervals_with_supervisor_rw_nx_clear_alternate"] = sum(
+        any(a != x["va"] and rw and not user and not nx
+            for a,rw,user,nx in physical_aliases(leaves,x["pa"],x["size"]))
+        for name,rows in r["roles"].items() if name.startswith("LOAD-") for x in rows)
+    remaining = int(single(r"^MEMORY: remaining pages in selected span = (0x[0-9a-f]+)$",text),16)
+    result["initial_pool_pages"] = r["initial_pool"]["pages"]
+    result["reported_remaining_pages"] = remaining
+    result["leaf_counts"] = dict(Counter(x[2] for x in leaves))
+    # Targeted hostile-input controls against the captured data, not the guest.
+    failures = 0
+    def rejected(fn):
+        nonlocal failures
+        try:
+            fn()
+        except ValueError:
+            failures += 1
+        else:
+            raise AssertionError("negative control accepted")
+    rejected(lambda: observe_window(leaves,r,regs.replace("RIP=ffffffff80000d51","RIP=ffffffff80000d50"),text,symbols))
+    rejected(lambda: observe_window(leaves,r,regs,text.replace("PAGING: observed BSP RSP = ","PAGING: invalid BSP RSP = "),symbols))
+    pa = int(result["minimum_physical"][0],16)
+    direct = int(single(r"^ADDRESS: HHDM offset = (0x[0-9a-f]+)$",text),16)
+    interior = by_va(leaves,direct+pa+PAGE*8,PAGE)
+    rejected(lambda: observe_window([x for x in leaves if x!=interior],r,regs,text,symbols))
+    # One interior page or huge leaf has an incorrect effective permission.
+    rejected(lambda: observe_window([x[:3]+(False,)+x[4:] if x==interior else x for x in leaves],r,regs,text,symbols))
+    wrong = dict(r, initial_pool=dict(base=pa,end=pa+PAGE,pages=1))
+    rejected(lambda: observe_window(leaves,wrong,regs,text,symbols))
+    wrong = dict(r,boot_map=[dict(x) for x in r["boot_map"]])
+    for x in wrong["boot_map"]:
+        if x["base"] <= pa < x["base"]+x["length"]:
+            x["kind"] = 0
+    rejected(lambda: observe_window(leaves,wrong,regs,text,symbols))
+    rejected(lambda: observe_window([x[:1]+(x[1]+PAGE,)+x[2:] if x==interior else x for x in leaves],r,regs,text,symbols))
+    # A descriptor that stops inside the very first frame cannot classify it.
+    wrong = dict(r,boot_map=[dict(x) for x in r["boot_map"]])
+    for x in wrong["boot_map"]:
+        if x["base"] <= pa < x["base"]+x["length"]:
+            x["length"] = pa+PAGE-1-x["base"]
+    rejected(lambda: observe_window(leaves,wrong,regs,text,symbols))
+    wrong = dict(r,roles=dict(r["roles"],synthetic_owner=[dict(pa=pa+PAGE,size=1)]))
+    rejected(lambda: observe_window(leaves,wrong,regs,text,symbols))
+    rejected(lambda: decode({p:b for p,b in tables.items() if p!=r["cr3"]},r["cr3"],r["physical_bits"],nxe))
+    result["negative_controls"] = failures
+    return result,r,rawserial
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("archives", type=Path, help="directory of the four exact Actions artifact ZIPs")
+    args = p.parse_args()
+    for lane,digest in sorted(ARCHIVES.items()):
+        archive = args.archives / ("m06-inherited-"+lane+".zip")
+        demand(sha(archive.read_bytes()) == digest, "archive SHA256 mismatch")
+        with zipfile.ZipFile(archive) as z:
+            demand(len(z.namelist()) == len(set(z.namelist())), "duplicate archive member")
+            demand("commit="+HEAD in z.read("m06-capture-build.txt").decode(), "wrong source")
+            image = json.loads(z.read(PREFIX+"image.json"))
+            elf = z.read(PREFIX+"kernel.elf")
+            demand(sha(elf) == ELF == image["elf_sha256"], "wrong exact ELF")
+            symbols = exact_instructions(elf)
+            a,ra,sa = check_launch(z,"launch-a",symbols)
+            b,rb,sb = check_launch(z,"launch-b",symbols)
+            demand(ra["launch"] != rb["launch"] and sa == sb and ra["cr3"] == rb["cr3"]
+                   and report_leaves(ra) == report_leaves(rb), "same-layout control premise differs")
+            controls=json.loads(z.read(PREFIX+"controls.json"))
+            demand(controls["cross_launch_rejections"]==2 and controls["same_root"]
+                   and controls["same_leaf_layout"] and controls["identical_serial"], "capture control not recorded")
+            print(lane, "launch-a",json.dumps(a,sort_keys=True))
+            print(lane, "launch-b",json.dumps(b,sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

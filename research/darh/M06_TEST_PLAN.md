@@ -201,3 +201,14 @@ host fixtures. It deliberately does not replace the existing boot gate.
 See exact-head CI and artifacts in #150 before counting any live run.
 Full stack/state lifetime, unenumerated owners, candidate comparison and
 physical evidence remain blocked.
+
+Morning consolidation: [exact-head ledger, retained minimum-window audit and
+hardware checklist](M06_MORNING_LEDGER.md). All four default capture lanes
+completed; eight ZIP-pinned replays reconstructed a conditional minimum
+64 KiB window from exact default ELF ABI plus halted registers, checked all
+128 page observations and 408 listed role intervals, and rejected 80
+host-only mutations. This advances C beyond isolated RSP samples, not the
+actual allocation bounds or proof of a materialized/live KernelState.
+The earliest next increment is the independently sourced actual allocation
+and full state/owner lifetime, then offline candidate comparison. Section D
+and physical experiments remain blocked.
