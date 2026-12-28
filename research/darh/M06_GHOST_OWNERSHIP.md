@@ -55,6 +55,39 @@ Local Python runs on 2026-12-28:
   or physical testing; the research CI addition runs only the synthetic
   self-test, not artifact replay.
 
+## Selector boundary review (2026-12-28)
+
+On the original #151 head `8509052cf8fc402fb16c40befb84787c8b8bd154`,
+the Python oracle accepted the low pool when a second usable entry
+started at `2**64 - 4095` with length 1. The entry extent is representable,
+but Rust's `page_align_up` uses checked addition of 4095, so
+`select_pool` rejects the entire map with `AddressOverflow`, independent
+of which region comes first. This is a source-derived Rust verdict;
+Rust was not available for local execution. The Python counterexample
+was executed against the original verified Git blob.
+
+The oracle now explicitly checks the alignment addition before rounding
+usable entries. Eight new negative and six positive boundary controls
+pin the exact u64 edge, zero and overflowing extents, inward alignment,
+the minimum 16-page threshold, the 1 MiB cutoff, and one-byte protected
+interval overlap versus adjacency. The existing CI command runs these
+controls as well as the original 12 negatives.
+
+Local mutation review: the new boundary controls rejected all 11 isolated
+Python variants: omitted alignment guard; strict inequality at its safe
+edge; treating kind 1 as selectable; inclusive overflowing end; zero
+extent acceptance; rounding start down; rounding end up; accepting 15
+pages; rejecting 16 pages; omitting the low-memory cutoff; and ignoring
+protected interval overlap. These were temporary source substitutions,
+not committed production changes or a general mutation score.
+
+Replayed the four SHA-256-pinned archives again: all eight captures
+consistent, 96 accounting and eight report-map mutations rejected.
+Python compilation and whitespace checks passed. This is offline replay
+of the same historical captures, not new QEMU, Rust execution or hardware
+evidence. The new malformed maps are synthetic arithmetic fixtures, not
+claims about possible physical addresses on the current x86-64 CPU.
+
 ## Boundaries and next gate
 
 A protected interval is evidence of an observed dependency, not a complete

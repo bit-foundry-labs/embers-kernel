@@ -49,7 +49,11 @@ def expected_pool(regions):
     options = []
     for (start, end), kind in rows:
         if kind == 0:
-            a = ((max(start, MINIMUM) + PAGE - 1) // PAGE) * PAGE
+            first = max(start, MINIMUM)
+            # Python integers do not overflow, but Rust's checked u64
+            # alignment must reject the entire map even if another span fits.
+            require(first <= LIMIT - PAGE, "alignment overflow")
+            a = ((first + PAGE - 1) // PAGE) * PAGE
             b = end // PAGE * PAGE
             if b - a >= MIN_PAGES * PAGE:
                 options.append((a, b))
@@ -132,6 +136,46 @@ def controls(regions, pool, claims, remaining, protected):
     return len(cases)
 
 
+def boundary_controls():
+    """Pin selector arithmetic and scope at the u64 and page boundaries."""
+    start = MINIMUM
+    valid = (start, MIN_PAGES * PAGE, 0)
+    expected = (start, start + MIN_PAGES * PAGE)
+    # The last aligned address can be rounded safely; one byte later cannot.
+    near_limit = (LIMIT - PAGE + 1, 1, 0)
+    invalid = [
+        [valid, near_limit],
+        [near_limit, valid],
+        [valid, (LIMIT - 1, 1, 1)],  # exclusive end cannot be 2**64
+        [valid, (LIMIT - PAGE, 0, 1)],
+        [(start, (MIN_PAGES - 1) * PAGE, 0)],
+        [(start + 1, MIN_PAGES * PAGE, 0)],  # inward alignment loses a page
+        [(start - PAGE, MIN_PAGES * PAGE, 0)],  # low-memory cutoff loses a page
+    ]
+    for regions in invalid:
+        expect_reject(lambda: expected_pool(regions))
+
+    positives = [
+        ([valid], expected),
+        ([valid, (LIMIT - PAGE, 1, 0)], expected),
+        ([valid, (LIMIT - PAGE + 1, 1, 1)], expected),  # non-usable: no rounding
+        ([(start + 1, (MIN_PAGES + 1) * PAGE, 0)],
+         (start + PAGE, start + (MIN_PAGES + 1) * PAGE)),
+        ([(start - PAGE, (MIN_PAGES + 1) * PAGE + 1, 0)], expected),
+    ]
+    for regions, pool in positives:
+        require(expected_pool(regions) == pool, "wrong aligned pool boundary")
+
+    # A one-byte intersection from below must not be mistaken for adjacency.
+    claims = (start, start + PAGE)
+    observed = (*expected, MIN_PAGES)
+    compare([valid], observed, claims, MIN_PAGES - 2,
+            [("adjacent owner", start - 1, 1)])
+    expect_reject(lambda: compare([valid], observed, claims, MIN_PAGES - 2,
+                                  [("partial owner", start - 1, 2)]))
+    print("boundary: 8 negative controls; 6 positive controls")
+
+
 def self_test():
     start = MINIMUM
     regions = [(start, 32 * PAGE, 0), (start + 32 * PAGE, PAGE, 5)]
@@ -193,5 +237,6 @@ if __name__ == "__main__":
     parser.add_argument("--archives", type=Path)
     args = parser.parse_args()
     self_test()
+    boundary_controls()
     if args.archives:
         replay(args.archives)
