@@ -9,7 +9,7 @@ root = Path(__file__).resolve().parent.parent
 memory_path = root / "rust-kernel" / "src" / "memory.rs"
 
 
-def missing_pool_method(status, stderr):
+def missing_pool_method(status, stderr, method="pool_mut", associated=False):
     """Accept only rustc's ordinary single missing-method failure."""
     if status != 1:
         return False
@@ -34,8 +34,10 @@ def missing_pool_method(status, stderr):
         return False
     code = errors[0].get("code")
     message = errors[0].get("message")
+    expected = (f"no function or associated item named `{method}`" if associated
+                else f"no method named `{method}`")
     return (isinstance(code, dict) and code.get("code") == "E0599"
-            and isinstance(message, str) and "no method named `pool_mut`" in message)
+            and isinstance(message, str) and expected in message)
 
 
 def check_diagnostic_filter():
@@ -52,6 +54,13 @@ def check_diagnostic_filter():
                            (1, primary.replace("pool_mut", "clone")), (1, summary)]:
         if missing_pool_method(status, output):
             raise SystemExit("accepted unexpected compiler result")
+    associated = primary.replace("no method named `pool_mut`",
+                                 "no function or associated item named `from_pool`")
+    if not missing_pool_method(1, associated + "\n" + summary,
+                               "from_pool", associated=True):
+        raise SystemExit("rejected expected raw constructor diagnostic")
+    if missing_pool_method(1, associated + "\n" + summary):
+        raise SystemExit("accepted mismatched method diagnostic")
     print("pool_mut: diagnostic controls passed")
 
 
@@ -104,25 +113,61 @@ fn access(allocator: &mut frame_registry::TransactionalFrameAllocator<16>) -> &m
             capture_output=True, text=True, check=False,
         )
 
-    smoke = compile_access("--cfg", 'feature="boot-ownership-smoke"')
-    if smoke.returncode != 0:
-        raise SystemExit("smoke pool_mut control failed:\n" + smoke.stderr)
-    print("pool_mut: compiled with boot-ownership-smoke")
+    feature = ("--cfg", 'feature="boot-ownership-smoke"')
+    for name, flags in [("normal", ()), ("smoke", feature)]:
+        result = compile_access(*flags)
+        if not missing_pool_method(result.returncode, result.stderr):
+            raise SystemExit(f"expected missing pool_mut in {name} (exit {result.returncode}):\n"
+                             + result.stderr)
+        print(f"pool_mut: rejected E0599 in {name}")
 
-    normal = compile_access()
-    if not missing_pool_method(normal.returncode, normal.stderr):
-        raise SystemExit(f"expected missing pool_mut method (exit {normal.returncode}):\n" + normal.stderr)
-    print("pool_mut: rejected E0599 without boot-ownership-smoke")
+    # Deliberately restore the removed escape hatch in the isolated copy.
+    # Both positive compilations must succeed or the negative test is vacuous.
+    registry.write_text(original + """
+impl<const N: usize> TransactionalFrameAllocator<N> {
+    pub fn pool_mut(&mut self) -> &mut FramePool {
+        &mut self.pool
+    }
+}
+""", encoding="utf-8")
+    for name, flags in [("normal", ()), ("smoke", feature)]:
+        exposed = compile_access(*flags)
+        if exposed.returncode != 0:
+            raise SystemExit(f"restored pool_mut control failed in {name}:\n" + exposed.stderr)
+        print(f"pool_mut: restored escape hatch compiled in {name} as expected")
 
-    guard = '#[cfg(feature = "boot-ownership-smoke")]'
-    lines = original.splitlines(keepends=True)
-    matches = [i for i, line in enumerate(lines[:-1])
-               if line.strip() == guard and lines[i + 1].lstrip().startswith("pub fn pool_mut(")]
-    if len(matches) != 1:
-        raise SystemExit("expected one feature guard immediately before pool_mut")
-    del lines[matches[0]]
-    registry.write_text("".join(lines), encoding="utf-8")
-    exposed = compile_access()
-    if exposed.returncode != 0:
-        raise SystemExit("unguarded pool_mut control failed:\n" + exposed.stderr)
-    print("pool_mut: guard removal exposed the method as expected")
+    registry.write_text(original, encoding="utf-8")
+    ledger_prefix = prefix + '\nmod frame_registry;\n#[path = ' + json.dumps(
+        str(memory_path.with_name("frame_ledger.rs"))) + ']\nmod frame_ledger;\n'
+    probe.write_text(ledger_prefix + """
+fn access(allocator: &mut frame_registry::TransactionalFrameAllocator<16>)
+    -> Result<frame_ledger::FrameLedger<8>, frame_ledger::LedgerError> {
+    frame_ledger::FrameLedger::<8>::from_allocator(allocator)
+}
+""", encoding="utf-8")
+    valid = compile_access(*feature)
+    if valid.returncode != 0:
+        raise SystemExit("transactional ledger control failed:\n" + valid.stderr)
+    print("from_allocator: compiled in smoke")
+
+    probe.write_text(ledger_prefix + """
+fn access(pool: &mut memory::FramePool)
+    -> Result<frame_ledger::FrameLedger<8>, frame_ledger::LedgerError> {
+    frame_ledger::FrameLedger::<8>::from_pool(pool)
+}
+""", encoding="utf-8")
+    raw = compile_access(*feature)
+    if not missing_pool_method(raw.returncode, raw.stderr, "from_pool", associated=True):
+        raise SystemExit("expected missing raw ledger constructor:\n" + raw.stderr)
+    print("from_pool: rejected E0599 in smoke")
+
+    probe.write_text(prefix + """
+fn access(pool: &mut memory::FramePool) -> Option<u64> {
+    pool.claim()
+}
+""", encoding="utf-8")
+    for name, flags in [("normal", ()), ("smoke", feature)]:
+        result = compile_access(*flags)
+        if not missing_pool_method(result.returncode, result.stderr, "claim"):
+            raise SystemExit(f"expected missing raw claim in {name}:\n" + result.stderr)
+        print(f"claim: rejected E0599 in {name}")
