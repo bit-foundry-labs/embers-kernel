@@ -33,3 +33,10 @@ jobs:
         run: TLA_DOWNLOAD=1 bash research/darh/check_integrated.sh
       - name: Check M06 synthetic inventory binding and overlap controls
         run: python3 research/darh/m06_inventory_reference.py
+      - name: Replay existing non-device M06 checker suites
+        run: |
+          python3 scripts/check_active_pte_qmp.py --self-test
+          python3 scripts/check_descriptor_qmp.py --self-test
+          python3 scripts/check_reserved_frame_hhdm_qmp.py --self-test
+          python3 scripts/check_paging_snapshot.py --self-test
+          python3 scripts/check_elf_loads.py --self-test
