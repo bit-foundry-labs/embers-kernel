@@ -570,15 +570,15 @@ fn check_boot_memory(
 
     // The normal boot checks frame accounting without running test scenarios.
     #[cfg(feature = "boot-ownership-smoke")]
-    run_ownership_smoke(allocator.pool_mut());
+    run_ownership_smoke(&mut allocator);
 
     (allocator, map)
 }
 
 #[cfg(feature = "boot-ownership-smoke")]
-fn run_ownership_smoke(pool: &mut memory::FramePool) {
+fn run_ownership_smoke(allocator: &mut frame_registry::TransactionalFrameAllocator<16>) {
     // This BSP-only test does not control CPU or IOMMU memory mappings.
-    let mut ledger = match frame_ledger::FrameLedger::<8>::from_pool(pool) {
+    let mut ledger = match frame_ledger::FrameLedger::<8>::from_allocator(allocator) {
         Ok(ledger) => ledger,
         Err(_) => {
             serial_write("ERROR: frame ownership ledger initialization failed\n");

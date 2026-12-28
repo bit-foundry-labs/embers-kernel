@@ -4,7 +4,7 @@ Refs #110, #149, #150, and #151. This experiment is independent of the
 unmerged research branches; baseline main is
 `cdb2507fc051ebd367aad70871508d08f5313574`.
 
-## Allocation path audit
+## Baseline allocation path audit
 
 Reviewed all 14 Rust kernel source files at that baseline. The live
 normal-boot path constructs one `FramePool` through
@@ -38,6 +38,25 @@ be wrong for this feature. A future authority design should either cordon
 this path as a fixture or represent its allocation explicitly through the
 transactional authority before using it for real work.
 
+## Consolidated feature path
+
+The first census revision demonstrated the split. The follow-up removes
+`TransactionalFrameAllocator::pool_mut` and gates the raw single-frame
+claim and standalone ledger-from-pool constructor to host tests only.
+The feature's `FrameLedger::from_allocator` now validates its capacity and
+reserves its complete backing through the transaction, under the numeric
+smoke-backing label 3. Each slot is derived from that checked run. No API
+constructs a live smoke ledger from a caller-supplied reservation record.
+If the pool or registry cannot accommodate the run, neither is advanced.
+
+The retained registry now records both the two-page boot owner and the
+eight-page smoke backing. A new temporary ledger receives a new range; the
+prior backing is not reused. Dropping the ledger never releases the range.
+Individual slot assignments and quarantine status still disappear when the
+fixture-local ledger drops. The retained backing record is therefore a
+conservative numeric reservation, not a persistent per-slot owner table,
+proof of quiescence or an access capability.
+
 ## Observation and expected result
 
 The feature-only getter reads the live ledger slot fields before its
@@ -45,8 +64,9 @@ destruction. The guest emits physical number, generation, state and active
 owner for all eight slots. Quarantined slots have no active owner, not a
 claim that prior access has drained. After moving KernelState, the guest
 reports all 16 persistent registry slots (including empty entries) and
-remaining pool pages. No allocation behavior, default boot policy,
-unsafe code, physical frame access or reclamation is changed.
+remaining pool pages. The normal build and default reservation policy
+are unchanged; the optional smoke now records its backing transactionally.
+No unsafe code, physical frame access or reclamation is introduced.
 
 The independent host serial checker verifies an exact, ordered census
 against the initial claim addresses and pre-smoke remaining count. For a
@@ -55,16 +75,18 @@ pool beginning at B and initially holding P pages:
 | Accounting domain | Expected pages |
 | --- | ---: |
 | Persistent registry: owner 1 | 2 |
-| Feature-local ledger: quarantined | 1 |
-| Feature-local ledger: owned by 2 | 1 |
-| Feature-local ledger: available | 6 |
+| Persistent registry: smoke backing label 3 | 8 |
+| Within smoke backing: quarantined | 1 |
+| Within smoke backing: owned by 2 | 1 |
+| Within smoke backing: available | 6 |
 | Numeric pool tail after the smoke | P - 10 |
 
-The eight smoke pages are absent from the retained registry, not free
-physical memory. This check relies on guest-reported fields and initial
-claims; it is not independent raw-memory observation. A separate
-same-launch QMP capture and raw-map comparison would be required for
-stronger evidence. The current M04 CI uses BIOS/max only.
+The three per-slot rows partition the eight-page backing, not additional
+allocated pages. The registry records ten numeric pages in total after the
+test. This check relies on guest-reported fields and initial claims; it is
+not independent raw-memory observation. A separate same-launch QMP capture
+and raw-map comparison would be required for stronger evidence. The
+current M04 CI uses BIOS/max only.
 
 ## Validation
 
@@ -73,14 +95,18 @@ python3 scripts/check_ownership_smoke.py --self-test
 python3 scripts/check_ownership_smoke.py build/m04-serial.log
 ```
 
-Local self-test accepted two positive reports and rejected 16 altered
-reports (missing, duplicate, reordered, wrong owner/generation, incorrect
-frame, wrong registry extent, unexpected registry entry, incorrect
-remaining count, incorrect initial claims, missing READY, wrong phase
-and unexplained record). Python compilation, workflow YAML and whitespace
-checks passed. Rust/QEMU are not installed locally; the new host getter
-test, compilation, formatting and live feature boot must pass fresh CI.
-The existing M04 assertions and gates remain intact.
+The original observation revision (`7a71e326`) passed all four
+workflows and its live BIOS/max census: two registered pages, eight
+unregistered temporary ledger pages, and 65,069 remaining numeric pages.
+The revised local serial self-test accepted two positive reports and
+rejected 20 altered reports, including missing, incorrect-owner,
+undersized and overlapping backing records. Python compilation and
+whitespace checks passed. The host tests preserve all 256 quarantine
+subsets and the independent overlapping-pool negative control, and add
+backing retention after drop, capacity/registry rejection atomicity and
+nonoverlapping backing for separate ledgers. Rust/QEMU are not installed
+locally; fresh CI must confirm these tests, formatting, compilation and
+the new live census. The existing M04 assertions and gates remain intact.
 
 Keep #110 Section D blocked. No full owner inventory, mapping survival,
 memory-ordering, hardware authority or stack retirement has been proved.

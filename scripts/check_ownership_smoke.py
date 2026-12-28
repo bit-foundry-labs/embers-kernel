@@ -45,7 +45,13 @@ def expected_rows(first, before):
         f"{PREFIX} registry slot {hex64(0)} start={hex64(first)} "
         f"pages={hex64(2)} owner={hex64(1)}"
     )
-    for index in range(1, 16):
+    # All temporary slot frames belong to this one retained backing range.
+    # The backing label is not the active owner of any individual slot.
+    rows.append(
+        f"{PREFIX} registry slot {hex64(1)} start={hex64(first + 2 * PAGE)} "
+        f"pages={hex64(8)} owner={hex64(3)}"
+    )
+    for index in range(2, 16):
         rows.append(f"{PREFIX} registry slot {hex64(index)} empty")
     rows.append(f"{PREFIX} retained remaining={hex64(before - 8)}")
     return rows
@@ -88,7 +94,8 @@ def fixture():
                                        "0x0000000000108000", "0x0000000000109000"), 2)],
         "MEMORY: boot reservation retained after initialization",
         f"{PREFIX} registry slot {hex64(0)} start=0x0000000000100000 pages={hex64(2)} owner={hex64(1)}",
-        *[f"{PREFIX} registry slot {hex64(i)} empty" for i in range(1, 16)],
+        f"{PREFIX} registry slot {hex64(1)} start=0x0000000000102000 pages={hex64(8)} owner={hex64(3)}",
+        *[f"{PREFIX} registry slot {hex64(i)} empty" for i in range(2, 16)],
         f"{PREFIX} retained remaining=0x0000000000000016",
         "READY: Embers Rust no_std entry reached.",
     ]
@@ -115,7 +122,11 @@ def self_test():
         replaced(5, "generation=0x0000000000000001", "generation=0x0000000000000000"),
         replaced(6, "frame=0x0000000000104000", "frame=0x0000000000103000"),
         replaced(13, "pages=0x0000000000000002", "pages=0x000000000000000a"),
-        replaced(14, " empty", " start=0x0000000000102000 pages=0x0000000000000008 owner=0x0000000000000002"),
+        replaced(14, " start=0x0000000000102000 pages=0x0000000000000008 owner=0x0000000000000003", " empty"),
+        replaced(14, "owner=0x0000000000000003", "owner=0x0000000000000002"),
+        replaced(14, "pages=0x0000000000000008", "pages=0x0000000000000007"),
+        replaced(14, "start=0x0000000000102000", "start=0x0000000000101000"),
+        replaced(15, " empty", " start=0x000000000010a000 pages=0x0000000000000001 owner=0x0000000000000004"),
         replaced(len(lines) - 2, "0x0000000000000016", "0x000000000000001e"),
         replaced(3, "0x0000000000103000", "0x0000000000102000"),
         replaced(2, "0x000000000000001e", "0x0000000000000007"),
@@ -141,10 +152,10 @@ def main():
     if args.self_test:
         self_test()
     if args.serial:
-        registered, smoke, remaining = check(args.serial.read_text())
-        print(f"PASS: {registered} persistent registered pages; {smoke} temporary ledger pages; "
-              f"{remaining} remaining numeric pages")
-        print("Smoke ledger pages are absent from the retained registry; no physical authority.")
+        boot, smoke, remaining = check(args.serial.read_text())
+        print(f"PASS: {boot + smoke} persistent registered pages "
+              f"({boot} boot + {smoke} smoke backing); {remaining} remaining numeric pages")
+        print("Smoke backing is retained; per-slot state is temporary, no physical authority.")
     if not args.self_test and not args.serial:
         parser.error("serial log or --self-test required")
 
