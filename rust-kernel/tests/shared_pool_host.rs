@@ -195,7 +195,10 @@ fn separate_smoke_ledgers_receive_distinct_registered_backing() {
     let a = first.acquire(owner).unwrap();
     let b = second.acquire(owner).unwrap();
     assert_eq!(first.physical_address(a, owner), Ok(BASE + 2 * PAGE_BYTES));
-    assert_eq!(second.physical_address(b, owner), Ok(BASE + 10 * PAGE_BYTES));
+    assert_eq!(
+        second.physical_address(b, owner),
+        Ok(BASE + 10 * PAGE_BYTES)
+    );
     assert_eq!(
         second.physical_address(a, owner),
         Err(LedgerError::InvalidToken)
