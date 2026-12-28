@@ -34,10 +34,11 @@ def missing_pool_method(status, stderr, method="pool_mut", associated=False):
         return False
     code = errors[0].get("code")
     message = errors[0].get("message")
-    expected = (f"no function or associated item named `{method}`" if associated
-                else f"no method named `{method}`")
+    expected = (f"no function or associated item named `{method}`",
+                f"no associated function or constant named `{method}`") if associated else (
+                    f"no method named `{method}`",)
     return (isinstance(code, dict) and code.get("code") == "E0599"
-            and isinstance(message, str) and expected in message)
+            and isinstance(message, str) and any(phrase in message for phrase in expected))
 
 
 def check_diagnostic_filter():
@@ -59,6 +60,11 @@ def check_diagnostic_filter():
     if not missing_pool_method(1, associated + "\n" + summary,
                                "from_pool", associated=True):
         raise SystemExit("rejected expected raw constructor diagnostic")
+    rust_190 = associated.replace("no function or associated item named",
+                                  "no associated function or constant named")
+    if not missing_pool_method(1, rust_190 + "\n" + summary,
+                               "from_pool", associated=True):
+        raise SystemExit("rejected rustc 1.90 associated function diagnostic")
     if missing_pool_method(1, associated + "\n" + summary):
         raise SystemExit("accepted mismatched method diagnostic")
     print("pool_mut: diagnostic controls passed")
