@@ -194,3 +194,10 @@ implementation/alias/physical capacity requirements remain blocked.
 Next: C, obtain complete inherited mapping evidence with independently
 sourced role extents and same-launch serial/QMP provenance, or explicitly
 record unavailable portions. Then offline D and hands-on E checklist.
+
+C follow-up: [inherited capture protocol](M06_INHERITED_CAPTURE.md)
+adds independent read-only review acquisition for the default image plus
+host fixtures. It deliberately does not replace the existing boot gate.
+See exact-head CI and artifacts in #150 before counting any live run.
+Full stack/state lifetime, unenumerated owners, candidate comparison and
+physical evidence remain blocked.

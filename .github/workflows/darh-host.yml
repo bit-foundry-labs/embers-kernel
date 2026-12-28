@@ -112,3 +112,63 @@ jobs:
           path: build/m06-release-evidence/
           if-no-files-found: error
           retention-days: 14
+
+  # Review-only, independent acquisition. No changes to the required boot gate.
+  m06-inherited-capture:
+    if: github.event.pull_request.number == 150
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [max, qemu64]
+        firmware: [bios, ovmf]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Provision exact toolchain and emulator
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal --component clippy --component rustfmt --target x86_64-unknown-none
+          bash scripts/install_qemu_ci.sh
+      - name: Build default release ISO and collect read-only evidence
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          CPU: ${{ matrix.cpu }}
+          FIRMWARE: ${{ matrix.firmware }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          python3 research/darh/m06_inherited_capture.py --self-test
+          make rust-iso RUST_FEATURES=
+          if [[ "$FIRMWARE" == ovmf ]]; then
+            firmware=/usr/share/ovmf/OVMF.fd
+          else
+            firmware=/usr/share/seabios/bios-256k.bin
+          fi
+          test -f "$firmware"
+          {
+            printf 'commit=%s\nprofile=default\nfirmware=%s\n' "$EXPECTED_HEAD" "$firmware"
+            (cd rust-kernel && rustc -vV && cargo -V)
+            sha256sum "$firmware" build/limine-binary-v12.9.6.tar.gz
+            qemu-system-x86_64 --version
+            dpkg-query -W qemu-system-x86 seabios ovmf
+          } | tee build/m06-capture-build.txt
+          python3 research/darh/m06_inherited_capture.py --cpu "$CPU" --firmware "$firmware" \
+            --iso build/embers-rust.iso \
+            --elf rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel \
+            --output build/m06-inherited-capture
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Preserve per-launch evidence even on capture failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m06-inherited-${{ matrix.cpu }}-${{ matrix.firmware }}
+          path: |
+            build/m06-capture-build.txt
+            build/m06-inherited-capture/
+          if-no-files-found: warn
+          retention-days: 14
