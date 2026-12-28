@@ -184,9 +184,13 @@ It executes verified source bytes directly, avoiding stale bytecode.
 This separate replay is not in the #150 workflow because #149 is not merged.
 No production source, PR #149 or Section D was changed.
 
-Next: finish A/B exact-image evidence and capacity assessment before C.
-See [release stack audit](M06_RELEASE_STACK_AUDIT.md) for verified CI counts,
-source lifetime/call-path review, proposed conservative margin, and the
-new research-only release ELF evidence collection job. Exact binary
-analysis, independently sourced full inherited inventory, same-launch
-provenance and later hands-on checklist remain open.
+A/B follow-up: [release stack audit](M06_RELEASE_STACK_AUDIT.md) and
+[exact-release RSP CFG audit](M06_RELEASE_CFG.md) pin the prior CI-built
+ELFs, provide conditional RSP/call-depth estimates and single fatal-stub
+costs, and independently derive static virtual LOAD/descriptor ranges.
+The full-entry 16 KiB proposal fails the conservative margin; a current
+post-init scalar call path is not a bound for a future handoff. B's new
+implementation/alias/physical capacity requirements remain blocked.
+Next: C, obtain complete inherited mapping evidence with independently
+sourced role extents and same-launch serial/QMP provenance, or explicitly
+record unavailable portions. Then offline D and hands-on E checklist.
