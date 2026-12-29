@@ -55,6 +55,12 @@ jobs:
         run: |
           rustfmt --edition=2021 --check research/kani_transactional_allocator.rs
           rustc --edition=2021 research/kani_transactional_allocator.rs -o /tmp/embers-transactional-harness-check
+      - name: Compile and run bounded smoke ledger constructor fixture (not a formal proof)
+        working-directory: rust-kernel
+        run: |
+          rustfmt --edition=2021 --check research/kani_ledger_backing.rs
+          rustc --edition=2021 --cfg 'feature="boot-ownership-smoke"' research/kani_ledger_backing.rs -o /tmp/embers-kani-ledger-check
+          /tmp/embers-kani-ledger-check
       - name: Provision QEMU and ISO tools with mirror fallback
         shell: bash
         run: bash scripts/install_qemu_ci.sh

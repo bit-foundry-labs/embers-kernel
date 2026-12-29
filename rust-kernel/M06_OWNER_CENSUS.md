@@ -110,3 +110,31 @@ the new live census. The existing M04 assertions and gates remain intact.
 
 Keep #110 Section D blocked. No full owner inventory, mapping survival,
 memory-ordering, hardware authority or stack retirement has been proved.
+
+## Constructor verification extension
+
+The existing allocator proofs do not by themselves verify how the feature-only
+ledger constructs its slots. The new standalone bounded harness imports the
+actual `FrameLedger::from_allocator`, the transactional allocator and the pool
+selector. It uses a single real boot permit per harness and synthetic aligned
+eligible map intervals at a low address and near the numeric `u64` limit.
+
+The six harnesses cover capacities 0, 1, 8, 32 and 33, available pool pages 0–33,
+and a full registry. The actual eight-frame smoke case uses 16 registry slots.
+The contract checks exact success/failure classification, initial slot numbers,
+generations and states, retained backing after the ledger leaves scope, and
+subsequent reservation boundaries. The separate mutation maps every slot to
+the same frame in a temporary copy and must fail the specific slot assertion.
+
+From the repository root, use the pinned Kani 0.68.0 installation:
+
+```sh
+RUSTFLAGS='--cfg=feature="boot-ownership-smoke"' kani rust-kernel/research/kani_ledger_backing.rs
+python3 rust-kernel/research/kani_ledger_negative_control.py
+```
+
+The memory workflow also compiles and runs a concrete constructor case with
+ordinary Rust. These harnesses do not establish physical eligibility, mapping
+authority, actual RAM at high numeric addresses, concurrent execution safety,
+or reclamation. CI results must be recorded at the evaluated revision before
+claiming that the bounded proof or mutation passed.

@@ -9,6 +9,9 @@ on:
       - "rust-kernel/research/KANI_TRANSACTIONAL_ALLOCATOR.md"
       - "rust-kernel/research/kani_transactional_negative_control.py"
       - "rust-kernel/src/frame_registry.rs"
+      - "rust-kernel/src/frame_ledger.rs"
+      - "rust-kernel/research/kani_ledger_backing.rs"
+      - "rust-kernel/research/kani_ledger_negative_control.py"
       - "rust-kernel/src/memory.rs"
       - ".github/workflows/kani-frame-registry.yml"
 
@@ -21,6 +24,9 @@ on:
       - "rust-kernel/research/KANI_TRANSACTIONAL_ALLOCATOR.md"
       - "rust-kernel/research/kani_transactional_negative_control.py"
       - "rust-kernel/src/frame_registry.rs"
+      - "rust-kernel/src/frame_ledger.rs"
+      - "rust-kernel/research/kani_ledger_backing.rs"
+      - "rust-kernel/research/kani_ledger_negative_control.py"
       - "rust-kernel/src/memory.rs"
       - ".github/workflows/kani-frame-registry.yml"
 
@@ -56,3 +62,13 @@ jobs:
         run: |
           set -euo pipefail
           python3 rust-kernel/research/kani_transactional_negative_control.py
+      - name: Check bounded smoke ledger constructor proof harnesses
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS='--cfg=feature="boot-ownership-smoke"' kani rust-kernel/research/kani_ledger_backing.rs
+      - name: Confirm Kani detects duplicate ledger backing slots (isolated negative control)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 rust-kernel/research/kani_ledger_negative_control.py

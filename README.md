@@ -8,21 +8,26 @@ We're investigating what the kernel should control when applications and AI agen
 
 **This is a research effort, not a working general-purpose operating system or a benchmark-proven AI-optimized kernel.**
 
-[Start learning](docs/learning/README.md) · [Validation Lab](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site) · [Contribute](CONTRIBUTING.md) · [Research roadmap](docs/CONTRIBUTOR_ROADMAP.md) · [Open issues](https://github.com/bit-foundry-labs/embers-kernel/issues) · [Contributor launch milestone](https://github.com/bit-foundry-labs/embers-kernel/issues/24)
+[Research Atlas](docs/research/ARCHITECTURE_MATRIX.md) · [Obsidian research bridge](docs/research/OBSIDIAN_BRIDGE.md) · [Start learning](docs/learning/README.md) · [Validation Lab](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site) · [Contribute](CONTRIBUTING.md) · [Research roadmap](docs/CONTRIBUTOR_ROADMAP.md) · [Open issues](https://github.com/bit-foundry-labs/embers-kernel/issues) · [Contributor launch milestone](https://github.com/bit-foundry-labs/embers-kernel/issues/24)
 
 ## Independent reviewers wanted
 
-**When can Embers reuse the memory behind its boot stack?** The [December review](https://github.com/bit-foundry-labs/embers-kernel/issues/110#issuecomment-7944107118) found a subtle dependency. `KernelState` owns its data, but the local variable holding it can still live on the old stack. Moving the stack pointer alone would leave that storage behind.
+**Our current priority is M06: taking ownership of paging without losing access to live kernel state.** Embers still uses Limine's page tables. Before replacing them, we need evidence that page-table frames are accounted for, the old stack stays live through its last use, and every required mapping will survive the transition.
 
-[Trace your first boot step](#learn-by-contributing) · [Run the kernel](#boot-embers-in-headless-qemu) · [See the latest results](#where-the-code-actually-stands) · [Browse open PRs](https://github.com/bit-foundry-labs/embers-kernel/pulls)
+[Review gate #110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) · [Run the kernel](#boot-embers-in-headless-qemu) · [Start with a host test](#try-a-test-without-booting-qemu) · [Open PRs](https://github.com/bit-foundry-labs/embers-kernel/pulls)
 
-| If you know… | Start here | A useful result for [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) |
+### Pick a current review task (December 28, 2026)
+
+| If you know… | Review target | What would help |
 | --- | --- | --- |
-| Rust ownership | [`kernel_entry` and `run_kernel`](rust-kernel/src/main.rs), [`KernelState`](rust-kernel/src/kernel_state.rs) | Pick one field. Identify its last use and where its storage must live after a future stack switch. Distinguish a source-level guarantee from what one optimized build happens to do. |
-| x86-64 and compiler output | [Stack measurements](https://github.com/bit-foundry-labs/embers-kernel/issues/110#issuecomment-7944107118) and [transition stack](rust-kernel/src/transition_stack.rs) | The reviewer observed at least 16,216 bytes of use in one build. Would a 16,384-byte stack be sufficient after `check_boot_memory` returns? Report the build, call path and any unmeasured exception overhead. |
-| Test design | [QEMU capture script](scripts/check_active_pte_qmp.py) and [mapping inventory](rust-kernel/research/mapping_inventory.rs) | Two boots can have the same CR3 value. Design a test that substitutes the first boot’s serial log into the second capture and explain how to detect it even when the layout matches. |
+| Rust ownership, allocators or formal verification | [#152](https://github.com/bit-foundry-labs/embers-kernel/pull/152), [ownership census](https://github.com/bit-foundry-labs/embers-kernel/blob/5f8d084195b4dcf332989774032a52095a4863b7/rust-kernel/M06_OWNER_CENSUS.md) | Try to find a path that consumes a frame without a retained reservation, or devise a negative test for a failed transaction. The optional smoke ledger now registers its backing; the individual owner tokens are still temporary. |
+| x86-64, Rust compiler output or exception handling | [#149](https://github.com/bit-foundry-labs/embers-kernel/pull/149), [release stack analysis in #150](https://github.com/bit-foundry-labs/embers-kernel/blob/c1c52eaf09df04ba3ec1d43dfa047310bb6f5d0a/research/darh/M06_RELEASE_CFG.md) | Trace the lifetime of `KernelState` and audit the exact post-init stack path, including exception overhead. The bounded release analysis estimates 19,864 bytes of RSP descent for one instrumented from-entry build; that already exceeds 16 KiB, and is not a complete stack bound. |
+| QEMU, paging or adversarial test design | [#150](https://github.com/bit-foundry-labs/embers-kernel/pull/150), [#151](https://github.com/bit-foundry-labs/embers-kernel/pull/151) | Challenge the captured raw-map/ownership oracle or demonstrate a same-launch association failure. Identify a missing frame owner, alias or malformed map that should be rejected. |
+| OS architecture and page-table semantics | [#110, Section D](https://github.com/bit-foundry-labs/embers-kernel/issues/110#d-hardware-writing-gate-blockers-remain-until-demonstrated-reviewed-and-approved), [paging contract](docs/PAGING_TRANSITION_V1.md) | Pick one live role (code, stack, allocator, IDT/GDT/TSS or fault handler). Specify which translations and permissions must be preserved under both roots, then propose a read-only or host-only test that would catch a mistake. |
 
-Post the commit, evidence and remaining uncertainty on [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110). The [paging contract](docs/PAGING_TRANSITION_V1.md) keeps page-table writes, root replacement, stack switching and frame reclamation blocked.
+All four named PRs are drafts. At the December 28 checkpoint, their exact heads passed **19 GitHub Actions workflows** in total; this is not independent approval or proof of complete hardware ownership. [#151](https://github.com/bit-foundry-labs/embers-kernel/pull/151) is stacked on #150. Please review the correct commit rather than treating draft evidence as part of `main`.
+
+A useful first review can be a source-linked finding, a reproducible test, a counterexample, or a correction to an assumption. Post the commit, expected result, actual result and remaining uncertainty on the relevant PR or [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110). **No privileged page-table writes, CR3 changes, stack switches or frame reclamation are authorized by these review tasks. Use QEMU, not physical hardware.**
 
 ### Try a test without booting QEMU
 
@@ -48,9 +53,14 @@ Pick one question and share a result someone else can reproduce. The time estima
 
 ## Validation Lab
 
-[![Preview of the Embers Kernel Validation Lab](docs/assets/validation-lab-preview.svg)](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site)
+[Follow the project roadmap](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#project) from Rust boot to isolated services and AI workload experiments. Dates are provisional. The [reading list](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#library) pairs research sources with practical questions.
 
-[Open the Embers Kernel Validation Lab](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site) to connect research questions, architectural decisions, protocol assumptions, tasks, code, CI evidence, QEMU results, risks, and the next smallest safe implementation step. The preview is a navigation aid, not a claim that pending hardware or protocol decisions are settled.
+[![Historical bootstrap stack snapshot for commit e6ad1980](docs/assets/validation-lab-preview.svg)](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#overview)
+
+The preview is a historical QEMU snapshot pinned to [`e6ad1980`](https://github.com/bit-foundry-labs/embers-kernel/commit/e6ad1980d6cab651bfea005fb621aa02e024a012), not the current M06 state or a claim that hardware or protocol decisions are settled. See the [validation runs](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#runs) for the snapshot evidence and the current reviewer checkpoint above for newer results.
+
+- [Review queue](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#reviews): inspect source and share reproducible findings on the linked GitHub issue. Use [private reporting](SECURITY.md) for suspected vulnerabilities.
+- [Research map](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#research) and [GitHub activity](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site/#github): explore research questions and repository updates separately from the tested snapshot.
 
 ## The engineering idea
 
@@ -88,6 +98,19 @@ These are emulator observations. The full exception suite under UEFI, Secure Boo
 | Boot stack | [#133](https://github.com/bit-foundry-labs/embers-kernel/pull/133), [#134](https://github.com/bit-foundry-labs/embers-kernel/pull/134) and [#139](https://github.com/bit-foundry-labs/embers-kernel/pull/139) compare entry RSP with the CPU trace and check the minimum 64 KiB window against the boot memory map. | When does the last dependency on the old stack end? |
 | Exception handling | [#138](https://github.com/bit-foundry-labs/embers-kernel/pull/138) checks the double-fault route to IST1. [#140](https://github.com/bit-foundry-labs/embers-kernel/pull/140) tests the descriptor guard. [#141](https://github.com/bit-foundry-labs/embers-kernel/pull/141) clears inherited FS and GS selectors when installing the GDT. | Would every required descriptor, handler and stack survive a page-table switch? |
 | Capture integrity | [#147](https://github.com/bit-foundry-labs/embers-kernel/pull/147) tests all 512 identity bits on the host. Each live boot rejected 24 identity changes and three incorrect final frames. | How can the serial log be tied to the same boot as the CPU snapshot? |
+
+### Latest M06 draft evidence (December 28)
+
+These are review candidates, not merged changes. The normal kernel still uses inherited page tables.
+
+| Draft | Evidence at the recorded revision | Remaining limitation |
+| --- | --- | --- |
+| [#149](https://github.com/bit-foundry-labs/embers-kernel/pull/149) (`6a609415`) | [4 passing workflows](https://github.com/bit-foundry-labs/embers-kernel/pull/149/checks); the feature probe reports an instrumented local `KernelState` extent and RSP. | No final storage lifetime or full stack capacity bound. |
+| [#150](https://github.com/bit-foundry-labs/embers-kernel/pull/150) (`c1c52eaf`) | [5 passing workflows](https://github.com/bit-foundry-labs/embers-kernel/pull/150/checks); sixteen default QEMU captures across BIOS/OVMF and two CPU profiles, bounded formal/host models and release-binary analysis. | Conditional inherited-stack and mapping evidence; no candidate-root survival or complete owner inventory. |
+| [#151](https://github.com/bit-foundry-labs/embers-kernel/pull/151) (`397094d2`) | [5 passing workflows](https://github.com/bit-foundry-labs/embers-kernel/pull/151/checks); independent numeric accounting oracle, eight retained capture replays and checked-alignment boundary controls. | Replay is not a new live boot; numerical consistency is not physical authority. |
+| [#152](https://github.com/bit-foundry-labs/embers-kernel/pull/152) (`5f8d0841`) | [5 passing workflows](https://github.com/bit-foundry-labs/embers-kernel/pull/152/checks); BIOS/max smoke observed ten registered pages (two boot + eight retained smoke backing), 256 host quarantine subsets, 20 rejected census-report mutations and the existing bounded Kani proofs. | Guest-reported bookkeeping, not independent physical ownership or persistent per-slot authority. |
+
+**The critical path is still open:** independently bind the registry to same-launch physical backing and a complete live-object inventory; resolve stack lifetime/capacity; construct and compare a candidate page-table root; then separately approve and validate a fail-closed transition. Section D of [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) remains blocked. No hardware testing or reclamation is authorized.
 
 ### Research you can run on a host
 
