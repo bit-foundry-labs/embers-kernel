@@ -57,3 +57,20 @@ This is a mathematical argument about the stated rules. The Rust implementation 
 The test `staggered_arrivals_and_adversarial_hints_stay_within_candidate_wait` checks all 15,625 six-choice recommendation patterns, repeated over nine ticks, for three specific arrival orders and each of limits one and two: 93,750 finite runs. Its choices include missing and invalid recommendations. Every simulated job has sufficient work and budget throughout the observation. The companion unlimited-suggestion case reaches nine waiting ticks, exceeding the candidate threshold of six for `N = 3` and `K = 2`. Neither result establishes the candidate for all inputs or proves unbounded starvation. The queue argument above supplies the reasoning beyond those examples.
 
 The `wait_accounting_matches_independent_tick_recount` test checks the observation metrics with a separate tick-by-tick recount across 112,500 finite runs. It varies three workloads, four horizons, unlimited and two limited policies, and every five-tick pattern of five hint choices. The recount uses the simulator's own dispatch and terminal events as input: it can reveal wait-accounting discrepancies, but does not independently validate that those scheduling events are correct or prove the waiting threshold.
+
+### Bounded completion and dispatch comparisons
+
+`tests/dispatch_oracle.rs` compares ordered completions and the horizon error
+on 729 three-job workloads, two policies and 13 horizons (18,954 cases).
+The indexed-list reference shares the simulator's tick ordering. Both can
+agree on an incorrect rule. A separate fixture covers late arrivals.
+
+For `observe_budgeted`, the reference ranks eligible jobs by valid hint,
+readiness time and input position. It uses no queue. IDs 9, 4, 7 make
+input order different from ID order. Each workload runs with all 64
+three-tick hint patterns drawn from those IDs and no hint. After tick two
+the scheduler falls back to the queue. Compare every dispatch in 46,656
+runs. All jobs have full funding, no suggestion limit and a 12-tick
+horizon. This comparison does not cover partial budgets or forced fallback.
+
+Run `cargo test --offline --manifest-path experiments/scheduler-baseline/Cargo.toml --test dispatch_oracle`.

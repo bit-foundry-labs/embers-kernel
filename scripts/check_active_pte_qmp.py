@@ -2,12 +2,17 @@
 """Inspect inherited ELF and opt-in stack mappings via paused QEMU QMP reads.
 
 The monitor never dereferences guessed guest pointers or modifies page tables.
-Only present 4 KiB leaf chains are supported; unsupported formats fail closed.
+ELF leaves must be 4 KiB; inherited stack walks also accept 2 MiB leaves.
 QEMU observation is not a formal hardware proof or DMA isolation evidence.
 """
 
 import argparse
+import hashlib
 import json
+import secrets
+import shutil
+import struct
+import uuid
 import re
 import socket
 import subprocess
@@ -70,6 +75,40 @@ def register_rsp(text: str) -> int:
     return int(hits[0], 16)
 
 
+def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physical_bits):
+    """Cross-check the minimum Limine window at pause, under the inherited root."""
+    def field(label):
+        rows = [line for line in text.splitlines() if line.startswith(label)]
+        check(len(rows) == 1 and re.fullmatch(re.escape(label) + r"0x[0-9a-f]{16}", rows[0]),
+              f"invalid or duplicated {label}")
+        return int(rows[0][len(label):], 16)
+
+    entry = field("BOOTSTACK: entry RSP = ")
+    # QEMU may log the entry block again when it stops before running it.
+    logged = {int(value, 16) for value in REG_RSP.findall(entry_state)}
+    check(logged == {entry}, "captured RSP differs from the CPU at entry")
+    base = field("BOOTSTACK: minimum base = ")
+    offset = field("ADDRESS: HHDM offset = ")
+    top = entry + 8
+    check(top < 1 << 64 and top % 16 == 0 and top - base == 65536
+          and canonical_48(base) and canonical_48(top - 1), "invalid entry window")
+    check(offset >= 0xffff800000000000 and offset % PAGE == 0
+          and offset <= base and top - offset <= PHYSICAL_RAM, "invalid stack HHDM span")
+    for rsp in (serial_bsp_rsp(text), paused_rsp):
+        check(rsp % 8 == 0 and base + 8 <= rsp <= entry, "RSP outside minimum stack")
+    pages = set()
+    for va in segment_probe_points({"vaddr": base, "memsz": top - base}):
+        physical, chain = walk_4k_only(root, va, read_word, physical_bits, allow_stack_2m=True)
+        check(physical == va - offset, "bootstrap frame differs from HHDM candidate")
+        check(all(pte & 2 for pte in chain) and not all(pte & 4 for pte in chain),
+              "bootstrap window requires supervisor writable mappings")
+        pages.add(physical // PAGE)
+    check(read_word(entry - offset) == 0, "invalid Limine return slot")
+    check(field("BOOTSTACK: kind-5 pages outside initial pool = ") == len(pages),
+          "bootstrap map count differs from walked pages")
+    return entry, base, len(pages)
+
+
 def inspect_bsp_stack_samples(early_rsp: int, live_rsp: int,
                               root: int, read_word,
                               physical_bits: int) -> dict[str, int]:
@@ -87,7 +126,7 @@ def inspect_bsp_stack_samples(early_rsp: int, live_rsp: int,
         check(canonical_48(rsp - 8), f"{name} RSP underflowed into canonical hole")
         frames = set()
         for va in (rsp - 8, rsp - 1):
-            phys, chain = walk_4k_only(root, va, read_word, physical_bits)
+            phys, chain = walk_4k_only(root, va, read_word, physical_bits, allow_stack_2m=True)
             check(phys < PHYSICAL_RAM,
                   f"{name} RSP translation exceeds observed QEMU RAM")
             check(all(bool(entry & 2) for entry in chain),
@@ -106,7 +145,7 @@ def xp_word(text: str) -> int:
 
 
 def walk_4k_only(root: int, va: int, read_word,
-                 physical_bits: int) -> tuple[int, list[int]]:
+                 physical_bits: int, *, allow_stack_2m: bool = False) -> tuple[int, list[int]]:
     """Walk one 48-bit VA; reject out-of-width physical fields at each level.
 
     Width comes from the checked CPU preflight. This is selected-field
@@ -130,6 +169,14 @@ def walk_4k_only(root: int, va: int, read_word,
         frame_field = value & FRAME_MASK
         check(frame_field >> physical_bits == 0,
               "reserved physical-address bits in present page-table entry")
+        if shift == 21 and value & (1 << 7) and allow_stack_2m:
+            size = 1 << 21
+            # Bit 12 is PAT, while bits 20:13 must be zero in a 2 MiB leaf.
+            check(frame_field & (size - 1) & ~(1 << 12) == 0,
+                  "reserved low physical-address bits in huge PTE")
+            physical = (frame_field & ~(size - 1)) + (va & (size - 1))
+            check(physical < PHYSICAL_RAM, "huge leaf outside observed QEMU RAM")
+            return physical, entries + [value]
         if shift > 12:
             check(value & (1 << 7) == 0, "unsupported large-page entry")
         entries.append(value)
@@ -208,15 +255,17 @@ def inspect_load_segments(loads: list[dict[str, int]],
         start, end = candidate
         check(end - start == segment["memsz"], "candidate span length mismatch")
         permissions = set()
+        frames = {}
         points = segment_probe_points(segment)
         for va in points:
             physical, chain = walk_4k_only(root, va, read_word, physical_bits)
+            frames[va // PAGE] = physical & FRAME_MASK
             expected = start + va - segment["vaddr"]
             check(physical == expected,
                   f"LOAD {index} VA 0x{va:016x} differs from Limine physical candidate")
             permissions.add((all(bool(value & 2) for value in chain),
                              any(bool(value & (1 << 63)) for value in chain)))
-        observed.append({"load": index, "flags": segment["flags"],
+        observed.append({"frames": list(frames.values()), "load": index, "flags": segment["flags"],
                          "pages": len({va // PAGE for va in points}),
                          "checks": len(points), "permissions": permissions})
     return observed
@@ -311,23 +360,110 @@ class Qmp:
         self.sock.close()
 
 
-def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
+def pack_extent(index, segment, frames):
+    """Rust load_capture.rs reads an index, count, VA, size and ordered frame bases."""
+    check(1 <= len(frames) <= MAX_PAGES_PER_SEGMENT, "invalid capture page count")
+    return struct.pack(f"<BBQQ{len(frames)}Q", index, len(frames),
+                       segment["vaddr"], segment["memsz"], *frames)
+
+
+CAPTURE = struct.Struct("<32s16sQQ")
+
+
+def verify_capture(checker, expected, rows, status, case):
+    result = subprocess.run([checker], input=expected + b"".join(rows),
+                            capture_output=True, timeout=10, check=False)
+    check(result.returncode == status,
+          f"{case}: LOAD validator returned {result.returncode}, expected {status}: "
+          f"{result.stderr[:256]!r}")
+    if status == 3:
+        check(result.stderr.strip() == b"LOAD mismatch: Backing",
+              f"{case}: unexpected rejection: {result.stderr[:256]!r}")
+
+
+def check_capture_controls(checker, expected, rows, previous):
+    """Change only host copies. Each live LOAD must be checked independently."""
+    check(len(rows) == 3, "expected exactly three LOAD records")
+    verify_capture(checker, expected, rows, 0, "current boot")
+    for i, row in enumerate(rows):
+        # First and last byte, so a parser that reads part of a field fails too.
+        for field, offsets in (("digest", (0, 31)), ("boot", (32, 47)),
+                               ("sample", (48, 55)), ("root", (56, 63))):
+            for offset in offsets:
+                mixed = list(rows)
+                mixed[i] = bytearray(row)
+                mixed[i][offset] ^= 1
+                verify_capture(checker, expected, mixed, 2, f"LOAD {i} changed {field} at byte {offset}")
+
+        # The final u64 is the last physical frame. Preserve alignment and
+        # all identity fields so only the backing comparison can reject it.
+        wrong = list(rows)
+        frame, = struct.unpack_from("<Q", row, len(row) - 8)
+        wrong[i] = row[:-8] + struct.pack("<Q", frame + PAGE)
+        verify_capture(checker, expected, wrong, 3, f"LOAD {i} wrong final frame")
+
+    if previous is not None:
+        verify_capture(checker, expected, previous, 2, "whole previous boot")
+        for i, old in enumerate(previous):
+            mixed = list(rows)
+            mixed[i] = old
+            verify_capture(checker, expected, mixed, 2, f"LOAD {i} previous boot")
+
+
+def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False, ovmf: Path | None = None) -> None:
     check(cpu in ("qemu64", "max"), "unsupported QEMU CPU profile")
-    loads = parse_loads(elf.read_bytes())
+    image = elf.read_bytes()
+    loads = parse_loads(image)
+    digest = hashlib.sha256(image).digest()
+    with tempfile.TemporaryDirectory(prefix="embers-inventory-") as directory:
+        work = Path(directory)
+        # Boot the same private ISO copy we inspect, even if the build path changes.
+        disk = work / "boot.iso"
+        shutil.copyfile(iso, disk)
+        embedded = work / "kernel.elf"
+        subprocess.run(["xorriso", "-osirrox", "on", "-indev", disk, "-extract",
+                        "/boot/embers.elf", embedded], check=True, timeout=30)
+        packaged = embedded.read_bytes()
+        check(packaged == image, "ELF differs from the kernel packaged in the ISO")
+        checker = work / "check-loads"
+        subprocess.run(["rustc", "--edition=2021", "research/mapping_inventory.rs",
+                        "-o", checker], cwd=Path(__file__).resolve().parents[1] / "rust-kernel",
+                       check=True, timeout=60)
+        entry_point, = struct.unpack_from("<Q", image, 24)
+        previous = None
+        for _ in range(2):
+            boot = uuid.uuid4()
+            expected, rows = capture_once(cpu, disk, loads, feature_stack, boot, digest,
+                                          hashlib.sha256(packaged).digest(), entry_point, ovmf)
+            check_capture_controls(checker, expected, rows, previous)
+            previous = rows
+        print(f"PASS: {cpu} inherited LOADs matched twice; whole and three single-LOAD replays rejected")
+        print("  Each boot rejected 24 identity changes and three incorrect final frames")
+        print("  Partial evidence only. No replacement root or transition approval.")
+
+
+def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, entry_point, ovmf):
     with tempfile.TemporaryDirectory(prefix="embers-pte-") as directory:
         location = Path(directory)
+        # The per-run file separates serial logs, but the guest prints no UUID.
+        # Matching CR3 values alone cannot detect a substituted same-layout log.
         serial = location / "serial.log"
         qmp_path = location / "qmp.sock"
+        entry_log = location / "entry.log"
+        # QEMU logs the CPU state once, before the first kernel instruction runs.
+        trace = ["-d", "cpu,exec", "-dfilter", f"{entry_point:#x}+1", "-D", str(entry_log)]
+        firmware = ["-bios", str(ovmf.resolve(strict=True))] if ovmf else []
         process = subprocess.Popen([
-            "qemu-system-x86_64", "-cpu", cpu, "-m", "256M",
-            "-cdrom", str(iso.resolve()), "-display", "none",
+            "qemu-system-x86_64", "-uuid", str(boot), "-cpu", cpu, "-m", "256M",
+            *firmware, "-net", "none", "-cdrom", str(iso.resolve()), "-display", "none",
             "-serial", f"file:{serial}", "-monitor", "none",
             "-qmp", f"unix:{qmp_path},server=on,wait=off",
-            "-no-reboot", "-no-shutdown",
+            "-no-reboot", "-no-shutdown", *(trace if feature_stack else []),
         ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         monitor = None
         try:
-            deadline = time.monotonic() + 15
+            timeout = 60 if ovmf else 15
+            deadline = time.monotonic() + timeout
             text = ""
             while time.monotonic() < deadline:
                 check(process.poll() is None, "QEMU exited before READY")
@@ -337,19 +473,22 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
                         break
                 time.sleep(0.05)
             else:
-                raise ValueError("QEMU did not report READY in 15 seconds")
+                raise ValueError(f"QEMU did not report READY in {timeout} seconds")
             observed = serial_cr3(text)
             early_rsp = serial_bsp_rsp(text) if not feature_stack else None
             physical_bits = validate_paging_snapshot(text)
             candidates = derive_candidates(loads, text)
             stack_base = feature_stack_base(text, loads) if feature_stack else None
             if not feature_stack:
-                check(STACK_BASE_LINE.search(text) is None,
+                check(STACK_BASE_LINE.search(text) is None and "BOOTSTACK:" not in text,
                       "default kernel unexpectedly logged feature stack")
             monitor = Qmp(qmp_path)
             monitor.execute("stop")
             state = monitor.execute("query-status")
             check(state.get("running") is False, "QEMU not paused")
+            live_boot = uuid.UUID(monitor.execute("query-uuid")["UUID"])
+            check(live_boot == boot, "unexpected QEMU boot UUID")
+            sample = secrets.randbelow((1 << 64) - 1) + 1
             registers = monitor.hmp("info registers")
             current = register_cr3(registers)
             live_rsp = register_rsp(registers) if not feature_stack else None
@@ -369,7 +508,7 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
                 root, loads[0]["vaddr"], read_word, physical_bits)
             print(f"PASS: paused {cpu} QEMU PT_LOAD page coverage matches Limine candidates")
             print(f"  MAXPHYADDR={physical_bits}; {mutation_checks} observed PTE mutations rejected (host-only)")
-            print(f"  inherited CR3=0x{current:016x}; 4 KiB leaves only")
+            print(f"  inherited CR3=0x{current:016x}; ELF leaves 4 KiB only; inherited stack leaves 4 KiB or 2 MiB")
             for result in results:
                 raw_rights = ", ".join(
                     f"RW-chain={rw},NX-bit-seen={nx}"
@@ -386,6 +525,12 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
                     print(f"  {label} RSP-8..RSP-1 physical frame=0x{frame:016x}")
                 print("  Point samples ONLY: no stack extent, provenance, or lifetime proof")
             if stack_base is not None:
+                entry, base, pages = inspect_entry_window(
+                    text, entry_log.read_text(), register_rsp(registers), root, read_word,
+                    physical_bits)
+                print(f"PASS: {cpu} bootstrap minimum window entry={entry:#x} base={base:#x} "
+                      f"pages={pages} supervisor RW, HHDM and return slot matched, "
+                      f"kind-5 pages outside initial pool={pages}")
                 stack_rights = inspect_feature_stack(
                     stack_base, loads, candidates, root, read_word, physical_bits)
                 rights = ", ".join(
@@ -394,7 +539,25 @@ def run(cpu: str, iso: Path, elf: Path, feature_stack: bool = False) -> None:
                 )
                 print(f"PASS: feature-only stack 4 pages/8 endpoints mapped in {cpu}")
                 print(f"  BSS stack VA=0x{stack_base:016x}; observed PTE bits: {rights}")
+            # Report the actual inherited leaf, independently of the BSS stack.
+            _, chain = walk_4k_only(root, serial_bsp_rsp(text) - 8, read_word,
+                                    physical_bits, allow_stack_2m=True)
+            leaf = "2 MiB" if len(chain) == 3 else "4 KiB"
+            firmware_name = "OVMF" if ovmf else "BIOS"
+            print(f"  {firmware_name} {cpu} feature_stack={feature_stack} early BSP RSP-8 leaf={leaf}")
             print("  QEMU host observation, NOT verified effective permissions or ownership")
+            # Controller expectations use the build ELF and serial-derived candidates.
+            # The observation uses the ISO digest, QMP UUID, CR3 and walked frames.
+            expected = CAPTURE.pack(digest, boot.bytes, sample, observed & FRAME_MASK)
+            identity = CAPTURE.pack(packaged_digest, live_boot.bytes, sample, root)
+            rows = []
+            for i, (segment, result) in enumerate(zip(loads, results, strict=True)):
+                first = candidates[i][0] & FRAME_MASK
+                last = (candidates[i][1] - 1) & FRAME_MASK
+                expected += pack_extent(i, segment, range(first, last + PAGE, PAGE))
+                rows.append(identity + pack_extent(i, segment, result["frames"]))
+            print(f"  ELF SHA256={digest.hex()} boot={boot} sample={sample:016x} root={root:#x}")
+            return expected, tuple(rows)
         finally:
             if monitor is not None:
                 monitor.close()
@@ -431,6 +594,65 @@ def self_test() -> None:
                   f"wrong rejection: expected {expected!r}, got {error!s}")
             return
         raise AssertionError("invalid input was accepted: " + expected)
+
+    # An unaligned 64 KiB window intersects a seventeenth page.
+    direct = 0xffff800000000000
+    start = direct + 0x100010
+    entry = start + 65536 - 8
+    report = ("BOOTSTACK: kind-5 pages outside initial pool = 0x0000000000000011\n"
+              f"BOOTSTACK: entry RSP = 0x{entry:016x}\n"
+              f"BOOTSTACK: minimum base = 0x{start:016x}\n"
+              f"ADDRESS: HHDM offset = 0x{direct:016x}\n"
+              f"PAGING: observed BSP RSP = 0x{entry - 32:016x}\n")
+    table = {0x1800: 0x2003, 0x2000: 0x3003, 0x3000: 0x4003, entry - direct: 0}
+    for i in range(17):
+        table[0x4800 + 8 * i] = (0x100000 + i * PAGE) | 3
+
+    def probe(log=report, rsp=entry, words=table, logged=(entry,)):
+        state = "\n".join(f"RSP={value:016x}" for value in logged)
+        return inspect_entry_window(log, state, rsp, root, words.__getitem__, 40)
+
+    def edited(**values):
+        """Replace the named report fields, leaving every other line intact."""
+        labels = {"entry": "BOOTSTACK: entry RSP = ", "base": "BOOTSTACK: minimum base = ",
+                  "hhdm": "ADDRESS: HHDM offset = ", "early": "PAGING: observed BSP RSP = "}
+        log = report
+        for name, value in values.items():
+            log = re.sub(re.escape(labels[name]) + "0x[0-9a-f]{16}", f"{labels[name]}0x{value:016x}", log)
+        return log
+
+    check(probe() == (entry, start, 17), "wrong bootstrap coverage")
+    rejected(lambda: probe(report.split("\n", 1)[1]), "invalid or duplicated")
+    rejected(lambda: probe(report.replace("0x0000000000000011", "0x0000000000000010")),
+             "map count differs")
+    rejected(lambda: probe(report + report), "invalid or duplicated")
+    rejected(lambda: probe(rsp=start), "RSP outside")
+    rejected(lambda: probe(words={**table, entry - direct: 1}), "invalid Limine return")
+    for i in range(17):
+        leaf = 0x4800 + 8 * i
+        rejected(lambda: probe(words={**table, leaf: 0}), "nonpresent page")
+        rejected(lambda: probe(words={**table, leaf: table[leaf] ^ PAGE}), "HHDM candidate")
+        rejected(lambda: probe(words={**table, leaf: table[leaf] & ~2}), "supervisor writable")
+    user = {k: v | 4 for k, v in table.items() if k != entry - direct}
+    rejected(lambda: probe(words=user), "supervisor writable")
+    for table_cell in (0x1800, 0x2000, 0x3000):
+        rejected(lambda: probe(words={**table, table_cell: table[table_cell] & ~2}), "supervisor writable")
+    # A shim that pushes before the capture reports a lower, still aligned RSP.
+    check(probe(logged=(entry, entry)) == (entry, start, 17), "repeated entry log rejected")
+    for logged in ((), (entry + 16,), (entry, entry + 16)):
+        rejected(lambda: probe(logged=logged), "captured RSP differs")
+    rejected(lambda: probe(report.replace(f"0x{entry:016x}", f"0x{entry:016X}")), "invalid or duplicated")
+    rejected(lambda: probe(edited(base=start + PAGE)), "invalid entry window")
+    rejected(lambda: probe(edited(entry=entry + 8, base=start + 8), logged=(entry + 8,)), "invalid entry window")
+    hole = 0x0000800000000010
+    rejected(lambda: probe(edited(entry=hole + 65528, base=hole), logged=(hole + 65528,)), "invalid entry window")
+    for offset in (direct - PAGE, direct + 8, direct + 0x200000):
+        rejected(lambda: probe(edited(hhdm=offset)), "invalid stack HHDM span")
+    high = direct + PHYSICAL_RAM + 16
+    rejected(lambda: probe(edited(entry=high + 65528, base=high), logged=(high + 65528,)), "invalid stack HHDM span")
+    rejected(lambda: probe(edited(early=start)), "RSP outside")
+    for rsp in (entry - 4, entry + 8):
+        rejected(lambda: probe(rsp=rsp), "RSP outside")
 
     # Guard against false positives from unrelated failures or broken fixtures.
     try:
@@ -595,7 +817,37 @@ def self_test() -> None:
     large_page[0x3000 + indices[2] * 8] |= 1 << 7
     rejected(lambda: inspect_bsp_stack_samples(
         early_rsp, paused_rsp, root, large_page.__getitem__, 40),
-        "unsupported large-page entry")
+        "reserved low physical-address bits")
+
+    # A valid huge leaf may have PAT set and must not read a fourth-level table.
+    huge = {0x1800: 0x2003, 0x2000: 0x3003, 0x3000: 0x1083,
+            entry - direct: 0}
+    check(probe(words=huge) == (entry, start, 17), "wrong huge stack coverage")
+    check(inspect_bsp_stack_samples(entry - 32, entry, root, huge.__getitem__, 40)
+          == {"early": (entry - 40 - direct) & ~(PAGE - 1),
+              "paused": (entry - 8 - direct) & ~(PAGE - 1)}, "wrong huge RSP backing")
+    rejected(lambda: walk_4k_only(root, start, huge.__getitem__, 40),
+             "unsupported large-page entry")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | PHYSICAL_RAM}),
+             "huge leaf outside observed QEMU RAM")
+    rejected(lambda: probe(words={**huge, 0x2000: huge[0x2000] & ~2}),
+             "supervisor writable")
+    rejected(lambda: probe(words={key: value | 4 for key, value in huge.items()
+                                  if key != entry - direct}),
+             "supervisor writable")
+    for bit in range(13, 21):
+        rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | (1 << bit)}),
+                 "reserved low physical-address bits")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | (1 << 40)}),
+             "reserved physical-address bits")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] | (1 << 21)}),
+             "HHDM candidate")
+    rejected(lambda: probe(words={**huge, 0x3000: huge[0x3000] & ~2}),
+             "supervisor writable")
+    rejected(lambda: probe(words={**huge, 0x2000: 0x83}),
+             "unsupported large-page entry")
+    rejected(lambda: probe(words={**huge, 0x1800: 0x2083}),
+             "unsupported large-page entry")
 
     # Out-of-width address bits must fail at every level *before* masking.
     assert test_mutated_captured_entries(root, va, cells.__getitem__, 40) == 4
@@ -621,18 +873,19 @@ if __name__ == "__main__":
     args.add_argument("--feature-stack", action="store_true",
                       help="inspect separately built transition-stack feature ELF")
     args.add_argument("--cpu", choices=("qemu64", "max"))
+    args.add_argument("--ovmf", type=Path, help="boot with a combined OVMF firmware image")
     args.add_argument("--iso", type=Path)
     args.add_argument("--elf", type=Path)
     parsed = args.parse_args()
     try:
         if parsed.self_test:
             check(parsed.cpu is None and parsed.iso is None and parsed.elf is None
-                  and not parsed.feature_stack,
+                  and not parsed.feature_stack and parsed.ovmf is None,
                   "self-test takes no QEMU arguments")
             self_test()
         else:
             check(parsed.cpu and parsed.iso and parsed.elf,
                   "live mode needs --cpu, --iso and --elf")
-            run(parsed.cpu, parsed.iso, parsed.elf, parsed.feature_stack)
+            run(parsed.cpu, parsed.iso, parsed.elf, parsed.feature_stack, parsed.ovmf)
     except (OSError, ValueError, KeyError, TimeoutError) as error:
         raise SystemExit(f"FAIL: {error}") from error

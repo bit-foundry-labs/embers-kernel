@@ -66,6 +66,14 @@ jobs:
             fi
             grep -Fq "transition-stack-smoke cannot be combined with fault injection modes." "$log"
           done
+          for feature in transition-stack-smoke fault-ud fault-pf fault-df fault-ro-write fault-nx-exec; do
+            log="../build/exception-logs/conflicting-descriptor-evidence-$feature.log"
+            if cargo check --release --offline --features "descriptor-evidence,$feature" >"$log" 2>&1; then
+              echo "Unexpected success for descriptor evidence with $feature" >&2
+              exit 1
+            fi
+            grep -Fq "descriptor-evidence cannot be combined with fault or stack features." "$log"
+          done
       - name: Validate permission-fault diagnostic parser on host
         run: python3 scripts/check_permission_fault.py --self-test
       - name: Validate isolated APT mirror fallback and security preservation

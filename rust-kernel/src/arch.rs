@@ -177,11 +177,16 @@ pub unsafe fn install() {
         // Segment loads read the GDT and can set descriptor accessed bits.
         // LTR also sets the TSS descriptor busy bit via a locked update.
         // Both blocks must expose those memory effects to the compiler.
+        // Limine's FS and GS selectors point past the end of this GDT, so
+        // reloading them would fault. Nothing uses either one. Load null.
         asm!(
             "mov ax, 0x10",
             "mov ds, ax",
             "mov es, ax",
             "mov ss, ax",
+            "mov ax, 0",
+            "mov fs, ax",
+            "mov gs, ax",
             out("ax") _,
             options(nostack, preserves_flags)
         );
