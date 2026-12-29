@@ -9,7 +9,7 @@ mod frame_registry;
 #[path = "../src/memory.rs"]
 mod memory;
 
-use frame_ledger::{FrameLedger, LedgerError, OwnerId};
+use frame_ledger::{FrameLedger, LedgerError, OwnerId, SMOKE_BACKING_OWNER};
 use frame_registry::{
     FrameRegistry, FrameReservation, RegistryError, TransactionError, TransactionalFrameAllocator,
 };
@@ -39,15 +39,45 @@ fn boot_record() -> FrameReservation {
     }
 }
 
+fn backing_record() -> FrameReservation {
+    FrameReservation {
+        start: BASE + 2 * PAGE_BYTES,
+        pages: 8,
+        owner: SMOKE_BACKING_OWNER,
+    }
+}
+
+#[test]
+fn smoke_observation_reflects_actual_slots_before_and_after_quarantine() {
+    let mut allocator = boot(16);
+    let mut ledger = FrameLedger::<8>::from_allocator(&mut allocator).unwrap();
+    let owner = OwnerId::new(2).unwrap();
+    let first = ledger.acquire(owner).unwrap();
+    assert_eq!(
+        ledger.smoke_slot(0),
+        Some((BASE + 2 * PAGE_BYTES, 1, "owned", 2))
+    );
+    ledger.quarantine(first, owner).unwrap();
+    assert_eq!(
+        ledger.smoke_slot(0),
+        Some((BASE + 2 * PAGE_BYTES, 1, "quarantined", 0))
+    );
+    assert_eq!(
+        ledger.smoke_slot(7),
+        Some((BASE + 9 * PAGE_BYTES, 0, "available", 0))
+    );
+    assert_eq!(ledger.smoke_slot(8), None);
+}
+
 #[test]
 fn every_quarantine_subset_preserves_the_shared_pool_partition() {
     let owner = OwnerId::new(2).unwrap();
     for mask in 0..=u8::MAX {
         let mut allocator = boot(16);
-        let mut ledger = FrameLedger::<8>::from_pool(allocator.pool_mut()).unwrap();
+        let mut ledger = FrameLedger::<8>::from_allocator(&mut allocator).unwrap();
         assert_eq!(allocator.remaining_pages(), 6);
-        // Pool consumption does not insert the ledger's pages into the registry.
-        assert_eq!(allocator.reservation(1), None);
+        // The backing record persists even when individual slot states change.
+        assert_eq!(allocator.reservation(1), Some(backing_record()));
         let tokens: [_; 8] = std::array::from_fn(|i| {
             let token = ledger.acquire(owner).unwrap();
             let address = BASE + (2 + i as u64) * PAGE_BYTES;
@@ -59,21 +89,21 @@ fn every_quarantine_subset_preserves_the_shared_pool_partition() {
         });
 
         assert_eq!(
-            allocator.reserve(7, 3),
+            allocator.reserve(7, 4),
             Err(TransactionError::Pool(ReservationError::InsufficientFrames))
         );
         assert_eq!(allocator.remaining_pages(), 6);
-        assert_eq!(allocator.reservation(1), None);
+        assert_eq!(allocator.reservation(1), Some(backing_record()));
         let tail = FrameReservation {
             start: BASE + 10 * PAGE_BYTES,
             pages: 6,
-            owner: 3,
+            owner: 4,
         };
-        assert_eq!(allocator.reserve(6, 3), Ok(tail));
+        assert_eq!(allocator.reserve(6, 4), Ok(tail));
         assert_eq!(allocator.remaining_pages(), 0);
         assert_eq!(allocator.reservation(0), Some(boot_record()));
-        assert_eq!(allocator.reservation(1), Some(tail));
-        assert_eq!(allocator.reservation(2), None);
+        assert_eq!(allocator.reservation(1), Some(backing_record()));
+        assert_eq!(allocator.reservation(2), Some(tail));
 
         assert_eq!(ledger.acquire(owner), Err(LedgerError::Exhausted));
         assert_eq!(ledger.quarantined_count(), mask.count_ones() as usize);
@@ -97,8 +127,10 @@ fn failed_ledger_construction_leaves_the_entire_tail_reservable() {
     for remaining in 1..8 {
         let mut allocator = boot(2 + remaining);
         assert!(matches!(
-            FrameLedger::<8>::from_pool(allocator.pool_mut()),
-            Err(LedgerError::InsufficientFrames)
+            FrameLedger::<8>::from_allocator(&mut allocator),
+            Err(LedgerError::BackingReservation(TransactionError::Pool(
+                ReservationError::InsufficientFrames
+            )))
         ));
         assert_eq!(allocator.remaining_pages(), remaining);
         assert_eq!(allocator.reservation(0), Some(boot_record()));
@@ -110,6 +142,75 @@ fn failed_ledger_construction_leaves_the_entire_tail_reservable() {
     }
 }
 
+#[test]
+fn dropping_smoke_ledger_retains_backing_and_never_reissues_its_frames() {
+    let mut allocator = boot(16);
+    {
+        let mut ledger = FrameLedger::<8>::from_allocator(&mut allocator).unwrap();
+        let owner = OwnerId::new(1).unwrap();
+        let token = ledger.acquire(owner).unwrap();
+        ledger.quarantine(token, owner).unwrap();
+    }
+    assert_eq!(allocator.reservation(1), Some(backing_record()));
+    assert_eq!(allocator.remaining_pages(), 6);
+    let next = allocator.reserve(6, 4).unwrap();
+    assert_eq!(next.start, BASE + 10 * PAGE_BYTES);
+    assert_eq!(allocator.reservation(1), Some(backing_record()));
+    assert_eq!(allocator.remaining_pages(), 0);
+}
+
+#[test]
+fn invalid_smoke_capacity_and_full_registry_leave_pool_unchanged() {
+    let mut allocator = boot(64);
+    assert!(matches!(
+        FrameLedger::<0>::from_allocator(&mut allocator),
+        Err(LedgerError::InvalidCapacity)
+    ));
+    assert!(matches!(
+        FrameLedger::<33>::from_allocator(&mut allocator),
+        Err(LedgerError::InvalidCapacity)
+    ));
+    assert_eq!(allocator.remaining_pages(), 62);
+    assert_eq!(allocator.reservation(1), None);
+    let first = allocator.reserve(1, 4).unwrap();
+    let second = allocator.reserve(1, 5).unwrap();
+    assert!(matches!(
+        FrameLedger::<8>::from_allocator(&mut allocator),
+        Err(LedgerError::BackingReservation(TransactionError::Registry(
+            RegistryError::CapacityExhausted
+        )))
+    ));
+    assert_eq!(allocator.remaining_pages(), 60);
+    assert_eq!(allocator.reservation(0), Some(boot_record()));
+    assert_eq!(allocator.reservation(1), Some(first));
+    assert_eq!(allocator.reservation(2), Some(second));
+}
+
+#[test]
+fn separate_smoke_ledgers_receive_distinct_registered_backing() {
+    let mut allocator = boot(18);
+    let mut first = FrameLedger::<8>::from_allocator(&mut allocator).unwrap();
+    let mut second = FrameLedger::<8>::from_allocator(&mut allocator).unwrap();
+    let owner = OwnerId::new(2).unwrap();
+    let a = first.acquire(owner).unwrap();
+    let b = second.acquire(owner).unwrap();
+    assert_eq!(first.physical_address(a, owner), Ok(BASE + 2 * PAGE_BYTES));
+    assert_eq!(
+        second.physical_address(b, owner),
+        Ok(BASE + 10 * PAGE_BYTES)
+    );
+    assert_eq!(
+        second.physical_address(a, owner),
+        Err(LedgerError::InvalidToken)
+    );
+    assert_eq!(allocator.reservation(1), Some(backing_record()));
+    assert_eq!(
+        allocator.reservation(2).unwrap().start,
+        BASE + 10 * PAGE_BYTES
+    );
+    assert_eq!(allocator.remaining_pages(), 0);
+}
+
 // Negative control for #110. Only the host selector can deliberately issue
 // independent pools from conflicting maps. The audit observes claims after
 // issuance and cannot prevent a conflict or authorize any physical access.
@@ -117,7 +218,7 @@ fn failed_ledger_construction_leaves_the_entire_tail_reservable() {
 fn shared_audit_detects_duplicate_issuance_by_independent_test_pools() {
     let owner = OwnerId::new(2).unwrap();
     let mut allocator = boot(16);
-    let mut ledger = FrameLedger::<8>::from_pool(allocator.pool_mut()).unwrap();
+    let mut ledger = FrameLedger::<8>::from_allocator(&mut allocator).unwrap();
     let addresses: [u64; 8] = std::array::from_fn(|_| {
         let token = ledger.acquire(owner).unwrap();
         ledger.physical_address(token, owner).unwrap()

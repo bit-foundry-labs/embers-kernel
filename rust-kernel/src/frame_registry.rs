@@ -176,11 +176,6 @@ impl<const N: usize> TransactionalFrameAllocator<N> {
     pub const fn remaining_pages(&self) -> u64 {
         self.pool.remaining()
     }
-
-    #[cfg(feature = "boot-ownership-smoke")]
-    pub fn pool_mut(&mut self) -> &mut FramePool {
-        &mut self.pool
-    }
 }
 
 #[cfg(test)]

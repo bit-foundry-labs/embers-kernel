@@ -37,6 +37,7 @@ jobs:
           make rust-provenance-test
           make rust-boot-pool-gate-test
           make rust-frame-registry-test
+          python3 scripts/check_ownership_smoke.py --self-test
           (cd rust-kernel && rustfmt --edition 2021 --check research/page_entry.rs research/page_walk.rs tests/page_research_integration.rs)
           (cd rust-kernel && clippy-driver --edition=2021 --test research/page_entry.rs -D warnings -o /tmp/embers-entry-clippy)
           (cd rust-kernel && clippy-driver --edition=2021 --test research/page_walk.rs -D warnings -o /tmp/embers-walk-clippy)
@@ -105,6 +106,7 @@ jobs:
           )
           print("PASS: M05 unique ownership, cross-owner denial and permanent quarantine")
           PY
+          python3 scripts/check_ownership_smoke.py build/m04-serial.log
       - name: Preserve boot and exception evidence
         if: always()
         uses: actions/upload-artifact@v4

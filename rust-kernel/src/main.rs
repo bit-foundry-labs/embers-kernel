@@ -277,6 +277,20 @@ pub extern "C" fn kernel_entry(#[cfg(feature = "transition-stack-smoke")] entry_
     #[cfg(not(feature = "transition-stack-smoke"))]
     let (frames, boot_map) = check_boot_memory();
     let state = kernel_state::KernelState::new(frames, boot_map);
+    #[cfg(feature = "transition-stack-smoke")]
+    {
+        // Materializing this local can change the optimized frame. Observe the
+        // instrumented build before the move, never infer the callee's layout.
+        let state_ref = core::hint::black_box(&state);
+        let post_init_rsp = paging_mode::sample_active_context().observed_rsp;
+        serial_write("BOOTSTACK: post-init RSP = ");
+        serial_write_hex(post_init_rsp);
+        serial_write("\nBOOTSTACK: local state base = ");
+        serial_write_hex(core::ptr::from_ref(state_ref).addr() as u64);
+        serial_write("\nBOOTSTACK: local state bytes = ");
+        serial_write_hex(core::mem::size_of_val(state_ref) as u64);
+        serial_write("\n");
+    }
     run_kernel(state)
 }
 
@@ -292,6 +306,30 @@ fn run_kernel(state: kernel_state::KernelState<16>) -> ! {
         halt_forever();
     }
     serial_write("MEMORY: boot reservation retained after initialization\n");
+
+    // The optional smoke image exposes the retained registry after the
+    // temporary M05 ledger has been dropped. No frame is read or written.
+    #[cfg(feature = "boot-ownership-smoke")]
+    {
+        for index in 0..16 {
+            serial_write("OWNER-EVIDENCE: registry slot ");
+            serial_write_hex(index as u64);
+            if let Some(record) = state.reservation(index) {
+                serial_write(" start=");
+                serial_write_hex(record.start);
+                serial_write(" pages=");
+                serial_write_hex(record.pages);
+                serial_write(" owner=");
+                serial_write_hex(u64::from(record.owner));
+            } else {
+                serial_write(" empty");
+            }
+            serial_write("\n");
+        }
+        serial_write("OWNER-EVIDENCE: retained remaining=");
+        serial_write_hex(state.smoke_remaining_pages());
+        serial_write("\n");
+    }
 
     #[cfg(feature = "descriptor-evidence")]
     {
@@ -546,15 +584,15 @@ fn check_boot_memory(
 
     // The normal boot checks frame accounting without running test scenarios.
     #[cfg(feature = "boot-ownership-smoke")]
-    run_ownership_smoke(allocator.pool_mut());
+    run_ownership_smoke(&mut allocator);
 
     (allocator, map)
 }
 
 #[cfg(feature = "boot-ownership-smoke")]
-fn run_ownership_smoke(pool: &mut memory::FramePool) {
+fn run_ownership_smoke(allocator: &mut frame_registry::TransactionalFrameAllocator<16>) {
     // This BSP-only test does not control CPU or IOMMU memory mappings.
-    let mut ledger = match frame_ledger::FrameLedger::<8>::from_pool(pool) {
+    let mut ledger = match frame_ledger::FrameLedger::<8>::from_allocator(allocator) {
         Ok(ledger) => ledger,
         Err(_) => {
             serial_write("ERROR: frame ownership ledger initialization failed\n");
@@ -606,6 +644,26 @@ fn run_ownership_smoke(pool: &mut memory::FramePool) {
     serial_write("\n");
     serial_write("OWNERSHIP: cross-owner access rejected\n");
     serial_write("OWNERSHIP: quarantined frame blocked from reuse\n");
+
+    // Read the actual eight slots before the feature-local ledger is dropped.
+    // These diagnostic values do not establish mapping or physical authority.
+    for index in 0..8 {
+        let Some((physical, generation, status, owner)) = ledger.smoke_slot(index) else {
+            serial_write("ERROR: ownership evidence slot missing\n");
+            halt_forever()
+        };
+        serial_write("OWNER-EVIDENCE: ledger slot ");
+        serial_write_hex(index as u64);
+        serial_write(" frame=");
+        serial_write_hex(physical);
+        serial_write(" generation=");
+        serial_write_hex(generation);
+        serial_write(" state=");
+        serial_write(status);
+        serial_write(" owner=");
+        serial_write_hex(u64::from(owner));
+        serial_write("\n");
+    }
 }
 
 fn serial_write_hex(value: u64) {
