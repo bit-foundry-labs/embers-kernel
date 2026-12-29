@@ -74,8 +74,18 @@ def check(serial):
     retained = "MEMORY: boot reservation retained after initialization"
     ready = "READY: Embers Rust no_std entry reached."
     require(lines.count(retained) == lines.count(ready) == 1, "missing or duplicated boot marker")
-    require(lines.index(evidence[7]) < lines.index(retained) < lines.index(evidence[8])
-            and lines.index(evidence[-1]) < lines.index(ready), "wrong observation phase")
+    # The scalar claims precede the temporary ledger census in the guest.
+    # Check their order as well as the transition to the retained registry.
+    anchors = (
+        f"MEMORY: frame claim 1 = {hex64(first)}",
+        f"MEMORY: frame claim 2 = {hex64(second)}",
+        f"MEMORY: remaining pages in selected span = {hex64(before)}",
+        f"OWNERSHIP: owner 2 frame = {hex64(service)}",
+        evidence[0], evidence[7], retained, evidence[8], evidence[-1], ready,
+    )
+    positions = [lines.index(anchor) for anchor in anchors]
+    require(all(left < right for left, right in zip(positions, positions[1:])),
+            "wrong observation phase")
     return 2, 8, before - 8
 
 
@@ -134,6 +144,11 @@ def self_test():
         lines[:-1],
         lines[:12] + lines[13:14] + lines[12:13] + lines[14:],  # wrong census phase
         lines + [f"{PREFIX} unexplained record"],
+        lines[:3] + lines[4:] + lines[3:4],  # owner report after READY
+        [lines[1], lines[0]] + lines[2:],  # reversed initial claims
+        [lines[2]] + lines[:2] + lines[3:],  # remainder before claims
+        lines[:3] + lines[4:5] + lines[3:4] + lines[5:],  # owner report inside census
+        lines[:2] + lines[3:4] + lines[2:3] + lines[4:],  # owner before remaining count
     ]
     for case in cases:
         try:
