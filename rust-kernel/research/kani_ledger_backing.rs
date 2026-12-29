@@ -79,15 +79,22 @@ fn check_constructor<const N: usize, const M: usize>(available: u8, high: bool) 
                 owner: 3,
             };
             assert_eq!(frames.reservation(1), Some(backing));
-            assert_eq!(ledger.available_count(), N);
-            assert_eq!(ledger.quarantined_count(), 0);
-            for index in 0..N {
-                let address = backing.start + index as u64 * PAGE_BYTES;
-                let expected = Some((address, 0, "available", 0));
-                assert!(
-                    ledger.smoke_slot(index) == expected,
-                    "ledger slot must match reserved backing"
-                );
+            #[cfg(not(kani))]
+            {
+                assert_eq!(ledger.available_count(), N);
+                assert_eq!(ledger.quarantined_count(), 0);
+                for index in 0..N {
+                    assert_slot(&ledger, backing.start, index);
+                }
+            }
+            // A universal symbolic index checks every in-range slot without
+            // expanding a second loop through the ledger.
+            #[cfg(kani)]
+            {
+                let index: usize = kani::any();
+                if index < N {
+                    assert_slot(&ledger, backing.start, index);
+                }
             }
             assert_eq!(ledger.smoke_slot(N), None);
             // The ledger leaves scope here. Its backing must remain recorded.
@@ -97,8 +104,16 @@ fn check_constructor<const N: usize, const M: usize>(available: u8, high: bool) 
 
     assert_eq!(frames.reservation(0), Some(boot));
     assert_eq!(frames.reservation(1), retained);
+    #[cfg(not(kani))]
     for index in 2..M {
         assert_eq!(frames.reservation(index), None);
+    }
+    #[cfg(kani)]
+    if M > 2 {
+        let index: usize = kani::any();
+        if index >= 2 && index < M {
+            assert_eq!(frames.reservation(index), None);
+        }
     }
     assert_eq!(frames.remaining_pages(), pages - consumed);
 
@@ -119,6 +134,15 @@ fn check_constructor<const N: usize, const M: usize>(available: u8, high: bool) 
     }
 }
 
+fn assert_slot<const N: usize>(ledger: &FrameLedger<N>, start: u64, index: usize) {
+    let address = start + index as u64 * PAGE_BYTES;
+    let expected = Some((address, 0, "available", 0));
+    assert!(
+        ledger.smoke_slot(index) == expected,
+        "ledger slot must match reserved backing"
+    );
+}
+
 #[cfg(kani)]
 mod verification {
     use super::check_constructor;
@@ -130,7 +154,7 @@ mod verification {
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(10)]
     fn actual_eight_frame_smoke_constructor() {
         let (available, high) = fixture();
         kani::cover!(available == 7 && high);
@@ -140,37 +164,28 @@ mod verification {
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(5)]
     fn minimum_valid_capacity() {
         let (available, high) = fixture();
         check_constructor::<1, 3>(available, high);
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
-    fn maximum_valid_capacity() {
-        let (available, high) = fixture();
-        kani::cover!(available == 31 && high);
-        kani::cover!(available == 32 && high);
-        check_constructor::<32, 3>(available, high);
-    }
-
-    #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(5)]
     fn zero_capacity_is_atomic() {
         let (available, high) = fixture();
         check_constructor::<0, 3>(available, high);
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(5)]
     fn oversized_capacity_is_atomic() {
         let (available, high) = fixture();
         check_constructor::<33, 3>(available, high);
     }
 
     #[kani::proof]
-    #[kani::unwind(40)]
+    #[kani::unwind(10)]
     fn full_registry_is_atomic() {
         let (available, high) = fixture();
         kani::cover!(available >= 8 && high);
@@ -178,7 +193,27 @@ mod verification {
     }
 }
 
-// Compile and run one real constructor case even without Kani.
+// Run one concrete case per process because the real boot permit is one-shot.
+#[cfg(not(kani))]
 fn main() {
-    check_constructor::<8, 16>(8, false);
+    let args: Vec<String> = std::env::args().collect();
+    assert_eq!(args.len(), 4, "usage: harness CASE AVAILABLE low|high");
+    let available = args[2].parse::<u8>().unwrap();
+    let high = match args[3].as_str() {
+        "low" => false,
+        "high" => true,
+        _ => panic!("invalid address domain"),
+    };
+    match args[1].as_str() {
+        "eight" => check_constructor::<8, 16>(available, high),
+        "min" => check_constructor::<1, 3>(available, high),
+        "max" => check_constructor::<32, 3>(available, high),
+        "zero" => check_constructor::<0, 3>(available, high),
+        "oversized" => check_constructor::<33, 3>(available, high),
+        "full" => check_constructor::<8, 1>(available, high),
+        _ => panic!("invalid case"),
+    }
 }
+
+#[cfg(kani)]
+fn main() {}

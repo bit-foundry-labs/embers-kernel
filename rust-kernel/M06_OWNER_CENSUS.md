@@ -119,8 +119,12 @@ actual `FrameLedger::from_allocator`, the transactional allocator and the pool
 selector. It uses a single real boot permit per harness and synthetic aligned
 eligible map intervals at a low address and near the numeric `u64` limit.
 
-The six harnesses cover capacities 0, 1, 8, 32 and 33, available pool pages 0–33,
-and a full registry. The actual eight-frame smoke case uses 16 registry slots.
+Five symbolic harnesses cover capacities 0, 1, 8 and 33, available pool pages
+0–33, and a full registry. The actual eight-frame smoke case uses 16 registry
+slots. The initial broad unwind bound of 40 caused substantial standard-library
+iterator expansion; the revised bounds are 5 or 10 and symbolic indices check
+all in-range slots. Unwinding assertions remain enabled. The 32-slot capacity
+is tested concretely rather than claimed as a symbolic proof.
 The contract checks exact success/failure classification, initial slot numbers,
 generations and states, retained backing after the ledger leaves scope, and
 subsequent reservation boundaries. The separate mutation maps every slot to
@@ -133,8 +137,11 @@ RUSTFLAGS='--cfg=feature="boot-ownership-smoke"' kani rust-kernel/research/kani_
 python3 rust-kernel/research/kani_ledger_negative_control.py
 ```
 
-The memory workflow also compiles and runs a concrete constructor case with
-ordinary Rust. These harnesses do not establish physical eligibility, mapping
+The memory workflow also compiles the actual constructor with ordinary Rust
+and checks the complete 408-case fixture matrix (six configurations, 34
+available-page counts, two address domains), one process per boot permit.
+It checks every slot and the aggregate available/quarantined counts.
+This is exhaustive over the stated finite fixture, not all possible maps. These harnesses do not establish physical eligibility, mapping
 authority, actual RAM at high numeric addresses, concurrent execution safety,
 or reclamation. CI results must be recorded at the evaluated revision before
 claiming that the bounded proof or mutation passed.

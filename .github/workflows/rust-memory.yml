@@ -60,7 +60,14 @@ jobs:
         run: |
           rustfmt --edition=2021 --check research/kani_ledger_backing.rs
           rustc --edition=2021 --cfg 'feature="boot-ownership-smoke"' research/kani_ledger_backing.rs -o /tmp/embers-kani-ledger-check
-          /tmp/embers-kani-ledger-check
+          for case in eight min max zero oversized full; do
+            for available in {0..33}; do
+              for domain in low high; do
+                /tmp/embers-kani-ledger-check "$case" "$available" "$domain"
+              done
+            done
+          done
+          echo "PASS: 408 concrete ledger constructor cases"
       - name: Provision QEMU and ISO tools with mirror fallback
         shell: bash
         run: bash scripts/install_qemu_ci.sh
