@@ -79,6 +79,21 @@ If rustup is installed with Homebrew instead of https://rustup.rs, the formula
 is keg-only. Add `$(brew --prefix rustup)/bin` to `PATH` so that `cargo` and
 `rustc` resolve to the rustup proxies that honor `rust-toolchain.toml`.
 
+### Container alternative (Ubuntu 24.04)
+
+On macOS or non-Ubuntu hosts, the root [`Dockerfile`](../Dockerfile) builds an
+`ubuntu:24.04` x86-64 image matching CI dependencies (Rust `1.90.0` and
+`stable`, QEMU, OVMF, `xorriso`, Java 17 with pinned TLC `1.7.4`, and Kani
+`0.68.0`):
+
+    docker build -t embers-dev .
+    docker run --rm -it -v "$PWD:/workspace" embers-dev
+
+Pass `--build-arg INSTALL_KANI=0` or `--build-arg INSTALL_TLC=0` for a smaller
+image when you only need Rust and QEMU checks. Inside the container, QEMU runs
+in software emulation (TCG) only and does not establish physical-hardware
+guarantees.
+
 ## Ubuntu 26.04 reproduction record (issue #8)
 
 This record is **emulator-only** evidence. The clean-environment check ran
