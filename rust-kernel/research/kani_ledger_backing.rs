@@ -50,13 +50,18 @@ fn check_constructor<const N: usize, const M: usize>(available: u8, high: bool) 
     assert_eq!(frames.remaining_pages(), pages);
 
     // Derive expected behavior from the fixture and contract, not the result.
-    // Pool exhaustion precedes registry exhaustion in the transactional API.
+    // Pool arithmetic precedes the capacity and registry checks. In the high
+    // fixture the exclusive end is the last aligned u64 address, so requesting
+    // even one extra page crosses the u64 limit; the low fixture cannot overflow.
     let expected_error = if N == 0 || N > 32 {
         Some(LedgerError::InvalidCapacity)
     } else if N as u64 > pages {
-        Some(LedgerError::BackingReservation(TransactionError::Pool(
-            ReservationError::InsufficientFrames,
-        )))
+        let reason = if high {
+            ReservationError::AddressOverflow
+        } else {
+            ReservationError::InsufficientFrames
+        };
+        Some(LedgerError::BackingReservation(TransactionError::Pool(reason)))
     } else if M == 1 {
         Some(LedgerError::BackingReservation(TransactionError::Registry(
             RegistryError::CapacityExhausted,
@@ -164,7 +169,9 @@ mod verification {
     }
 
     #[kani::proof]
-    #[kani::unwind(5)]
+    // The slot status comparison includes the nine-byte "available" string.
+    // Allow its memcmp loop to finish without disabling unwinding assertions.
+    #[kani::unwind(12)]
     fn minimum_valid_capacity() {
         let (available, high) = fixture();
         check_constructor::<1, 3>(available, high);
