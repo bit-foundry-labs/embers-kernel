@@ -61,7 +61,9 @@ fn check_constructor<const N: usize, const M: usize>(available: u8, high: bool) 
         } else {
             ReservationError::InsufficientFrames
         };
-        Some(LedgerError::BackingReservation(TransactionError::Pool(reason)))
+        Some(LedgerError::BackingReservation(TransactionError::Pool(
+            reason,
+        )))
     } else if M == 1 {
         Some(LedgerError::BackingReservation(TransactionError::Registry(
             RegistryError::CapacityExhausted,
