@@ -4,6 +4,7 @@ use crate::memory::{
     claim_boot_pool_permit, select_boot_pool, BootMapSnapshot, FramePool, MapError, Region,
     MAX_BOOT_REGIONS, REQUIRED_BOOT_PAGES,
 };
+use core::cell::UnsafeCell;
 use core::ptr::{addr_of, read_volatile};
 
 #[repr(C)]
@@ -40,6 +41,13 @@ static mut MEMORY_MAP_REQUEST: LimineMemoryMapRequest = LimineMemoryMapRequest {
     revision: 0,
     response: core::ptr::null(),
 };
+
+struct BootMapStorage(UnsafeCell<[Region; MAX_BOOT_REGIONS]>);
+unsafe impl Sync for BootMapStorage {}
+
+// boot map copy, in .bss so it stays off the limine stack
+static BOOT_MAP_STORAGE: BootMapStorage =
+    BootMapStorage(UnsafeCell::new([Region::EMPTY; MAX_BOOT_REGIONS]));
 
 #[derive(Debug)]
 pub enum BootMapError {
@@ -78,7 +86,8 @@ pub fn initial_frame_pool() -> Result<BootPoolSelection, BootMapError> {
     }
 
     // Fixed maximum prevents unbounded parsing and boot stack growth.
-    let mut regions = [Region::EMPTY; MAX_BOOT_REGIONS];
+    let regions: &'static mut [Region; MAX_BOOT_REGIONS] =
+        unsafe { &mut *BOOT_MAP_STORAGE.0.get() };
     for (index, slot) in regions[..count].iter_mut().enumerate() {
         // SAFETY: The pointer array is a Limine-owned allocation of at least
         // count valid entries, mapped and stable under the above assumption.
@@ -100,7 +109,8 @@ pub fn initial_frame_pool() -> Result<BootPoolSelection, BootMapError> {
     // them. We never keep references into bootloader-owned response memory.
     let pool = select_boot_pool(permit, &regions[..count], REQUIRED_BOOT_PAGES)
         .map_err(BootMapError::InvalidMap)?;
+    let regions: &'static [Region] = regions;
     let map =
-        BootMapSnapshot::from_copied_entries(regions, count).ok_or(BootMapError::InvalidCount)?;
+        BootMapSnapshot::from_retained(&regions[..count]).ok_or(BootMapError::InvalidCount)?;
     Ok(BootPoolSelection { pool, map })
 }

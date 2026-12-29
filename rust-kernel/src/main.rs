@@ -276,25 +276,27 @@ pub extern "C" fn kernel_entry(#[cfg(feature = "transition-stack-smoke")] entry_
     let (frames, boot_map) = check_boot_memory(stack_base);
     #[cfg(not(feature = "transition-stack-smoke"))]
     let (frames, boot_map) = check_boot_memory();
-    let state = kernel_state::KernelState::new(frames, boot_map);
+    let Some(state) = KERNEL_STATE.install(kernel_state::KernelState::new(frames, boot_map)) else {
+        serial_write("ERROR: kernel state already installed\n");
+        halt_forever()
+    };
     #[cfg(feature = "transition-stack-smoke")]
     {
-        // Materializing this local can change the optimized frame. Observe the
-        // instrumented build before the move, never infer the callee's layout.
-        let state_ref = core::hint::black_box(&state);
         let post_init_rsp = paging_mode::sample_active_context().observed_rsp;
         serial_write("BOOTSTACK: post-init RSP = ");
         serial_write_hex(post_init_rsp);
-        serial_write("\nBOOTSTACK: local state base = ");
-        serial_write_hex(core::ptr::from_ref(state_ref).addr() as u64);
-        serial_write("\nBOOTSTACK: local state bytes = ");
-        serial_write_hex(core::mem::size_of_val(state_ref) as u64);
+        serial_write("\nBOOTSTACK: installed state base = ");
+        serial_write_hex(core::ptr::from_ref(&*state).addr() as u64);
+        serial_write("\nBOOTSTACK: installed state bytes = ");
+        serial_write_hex(core::mem::size_of_val(&*state) as u64);
         serial_write("\n");
     }
     run_kernel(state)
 }
 
-fn run_kernel(state: kernel_state::KernelState<16>) -> ! {
+static KERNEL_STATE: kernel_state::StateSlot<16> = kernel_state::StateSlot::empty();
+
+fn run_kernel(state: &'static mut kernel_state::KernelState<16>) -> ! {
     // Preserve a kernel-owned copy of the Limine classifications past
     // check_boot_memory(). These entries are metadata, not access tokens.
     if state.boot_regions().is_empty() {

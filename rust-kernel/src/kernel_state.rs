@@ -1,10 +1,37 @@
 //! Bootstrap-owned kernel state. This is not global physical-memory authority.
 use crate::frame_registry::{FrameReservation, TransactionError, TransactionalFrameAllocator};
 use crate::memory::{BootMapSnapshot, Region};
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub struct KernelState<const N: usize> {
     frames: TransactionalFrameAllocator<N>,
     boot_map: BootMapSnapshot,
+}
+
+pub struct StateSlot<const N: usize> {
+    installed: AtomicBool,
+    value: UnsafeCell<MaybeUninit<KernelState<N>>>,
+}
+
+unsafe impl<const N: usize> Sync for StateSlot<N> {}
+
+impl<const N: usize> StateSlot<N> {
+    pub const fn empty() -> Self {
+        Self {
+            installed: AtomicBool::new(false),
+            value: UnsafeCell::new(MaybeUninit::uninit()),
+        }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    pub fn install(&'static self, state: KernelState<N>) -> Option<&'static mut KernelState<N>> {
+        self.installed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(unsafe { (*self.value.get()).write(state) })
+    }
 }
 
 impl<const N: usize> KernelState<N> {
