@@ -160,14 +160,46 @@ mod verification {
         (available, kani::any())
     }
 
+    // Partition the original 68 cases by address domain and admission outcome.
+    // Every case still invokes the same constructor and checks the same contract.
     #[kani::proof]
     #[kani::unwind(10)]
     fn actual_eight_frame_smoke_constructor() {
-        let (available, high) = fixture();
-        kani::cover!(available == 7 && high);
-        kani::cover!(available == 8 && high);
-        kani::cover!(available == 33 && !high);
-        check_constructor::<8, 16>(available, high);
+        let available: u8 = kani::any();
+        kani::assume(available >= 8 && available <= 33);
+        kani::cover!(available == 8);
+        kani::cover!(available == 33);
+        check_constructor::<8, 16>(available, false);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn eight_frame_high_admission() {
+        let available: u8 = kani::any();
+        kani::assume(available >= 8 && available <= 33);
+        kani::cover!(available == 8);
+        kani::cover!(available == 33);
+        check_constructor::<8, 16>(available, true);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn eight_frame_low_exhaustion() {
+        let available: u8 = kani::any();
+        kani::assume(available < 8);
+        kani::cover!(available == 0);
+        kani::cover!(available == 7);
+        check_constructor::<8, 16>(available, false);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn eight_frame_high_overflow() {
+        let available: u8 = kani::any();
+        kani::assume(available < 8);
+        kani::cover!(available == 0);
+        kani::cover!(available == 7);
+        check_constructor::<8, 16>(available, true);
     }
 
     #[kani::proof]
