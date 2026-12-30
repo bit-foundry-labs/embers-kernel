@@ -334,15 +334,22 @@ def inspect_feature_stack(base: int, loads: list[dict[str, int]],
 
 
 class Qmp:
-    def __init__(self, location: Path):
+    def __init__(self, location: Path, *, event_handler=None):
+        # Opt-in research observer. Legacy callers retain the same behavior.
+        self.event_handler = event_handler
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(5.0)
-        self.sock.connect(str(location))
-        self.file = self.sock.makefile("rwb", buffering=0)
-        greeting = self._message()
-        check("QMP" in greeting, "missing QMP greeting")
-        self.sequence = 0
-        self.execute("qmp_capabilities")
+        self.file = None
+        try:
+            self.sock.settimeout(5.0)
+            self.sock.connect(str(location))
+            self.file = self.sock.makefile("rwb", buffering=0)
+            greeting = self._message()
+            check("QMP" in greeting, "missing QMP greeting")
+            self.sequence = 0
+            self.execute("qmp_capabilities")
+        except BaseException:
+            self.close()
+            raise
 
     def _message(self) -> dict:
         for _ in range(32):
@@ -351,6 +358,8 @@ class Qmp:
             response = json.loads(line)
             if "event" not in response:
                 return response
+            if self.event_handler is not None:
+                self.event_handler(response)
         raise ValueError("too many unsolicited QMP messages")
 
     def execute(self, command: str, arguments=None):
@@ -371,8 +380,11 @@ class Qmp:
         return value
 
     def close(self):
-        self.file.close()
-        self.sock.close()
+        try:
+            if self.file is not None:
+                self.file.close()
+        finally:
+            self.sock.close()
 
 
 def pack_extent(index, segment, frames):

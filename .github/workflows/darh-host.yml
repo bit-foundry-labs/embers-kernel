@@ -55,6 +55,10 @@ jobs:
         run: python3 research/darh/m06_rsp_cfg.py --self-test
       - name: Check retained capture acquisition order and presence
         run: python3 research/darh/m06_retained_bounds.py --self-test
+      - name: Rehearse single-launch QMP event continuity (mock transport)
+        run: |
+          python3 -B -S -E research/darh/m06_qmp_continuity.py --self-test
+          python3 -B -S -E -O research/darh/m06_qmp_continuity.py --self-test
       - name: Check synthetic M06 ghost ownership oracle
         run: python3 research/darh/m06_ghost_ownership.py
       - name: Replay existing non-device M06 checker suites
