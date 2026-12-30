@@ -214,9 +214,9 @@ mod verification {
     }
 
     #[kani::proof]
-    // The byte comparison targets the earlier str-equality unwind expansion.
-    // Unwinding assertions remain enabled.
-    #[kani::unwind(5)]
+    // Kani still expands the nine-byte comparison through memcmp. Retain the
+    // previously passing unwind budget; unwinding assertions remain enabled.
+    #[kani::unwind(12)]
     fn minimum_valid_capacity() {
         let (available, high) = fixture();
         check_constructor::<1, 3>(available, high);
