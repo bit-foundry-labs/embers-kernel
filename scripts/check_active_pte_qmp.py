@@ -668,6 +668,9 @@ def self_test() -> None:
         (top - 1, 0x230, wide, "overlaps bootstrap stack"),
         (start - PAGE, 65536 + 2 * PAGE, wide, "overlaps bootstrap stack"),
         (rw_va, 0x230, [*state_loads, state_loads[2]], "RX/R/RW load inventory"),
+        (rw_va, 0x230, [*state_loads, {**state_loads[2], "vaddr": rw_va + 2 * PAGE}],
+         "RX/R/RW load inventory"),
+        (top - 1, 1, wide, "overlaps bootstrap stack"),
     ):
         case = lambda: probe(edited(state=state, size=size), loads=loads)
         if reason is None:
