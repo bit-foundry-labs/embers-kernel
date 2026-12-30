@@ -23,6 +23,9 @@ use memory::{
 // high selects an aligned exclusive end just below the u64 address limit.
 fn check_constructor<const N: usize, const M: usize>(available: u8, high: bool) {
     assert!(available <= 33 && M >= 1);
+    // The proof indices below represent all indices for the verified capacities.
+    #[cfg(kani)]
+    assert!(N <= 256 && M <= 256);
     let pages = u64::from(available);
     let length = (pages + 2) * PAGE_BYTES;
     let base = if high {
@@ -98,7 +101,7 @@ fn check_constructor<const N: usize, const M: usize>(available: u8, high: bool) 
             // expanding a second loop through the ledger.
             #[cfg(kani)]
             {
-                let index: usize = kani::any();
+                let index = usize::from(kani::any::<u8>());
                 if index < N {
                     assert_slot(&ledger, backing.start, index);
                 }
@@ -117,7 +120,7 @@ fn check_constructor<const N: usize, const M: usize>(available: u8, high: bool) 
     }
     #[cfg(kani)]
     if M > 2 {
-        let index: usize = kani::any();
+        let index = usize::from(kani::any::<u8>());
         if index >= 2 && index < M {
             assert_eq!(frames.reservation(index), None);
         }
@@ -143,11 +146,19 @@ fn check_constructor<const N: usize, const M: usize>(available: u8, high: bool) 
 
 fn assert_slot<const N: usize>(ledger: &FrameLedger<N>, start: u64, index: usize) {
     let address = start + index as u64 * PAGE_BYTES;
-    let expected = Some((address, 0, "available", 0));
-    assert!(
-        ledger.smoke_slot(index) == expected,
-        "ledger slot must match reserved backing"
-    );
+    // Compare the diagnostic bytes directly rather than invoking tuple/str
+    // equality; the expected physical address, generation, state and owner
+    // remain identical to the original contract.
+    let matches = match ledger.smoke_slot(index) {
+        Some((physical, generation, status, owner)) => {
+            physical == address
+                && generation == 0
+                && status.as_bytes() == b"available"
+                && owner == 0
+        }
+        None => false,
+    };
+    assert!(matches, "ledger slot must match reserved backing");
 }
 
 #[cfg(kani)]
@@ -203,9 +214,9 @@ mod verification {
     }
 
     #[kani::proof]
-    // The slot status comparison includes the nine-byte "available" string.
-    // Allow its memcmp loop to finish without disabling unwinding assertions.
-    #[kani::unwind(12)]
+    // The byte comparison targets the earlier str-equality unwind expansion.
+    // Unwinding assertions remain enabled.
+    #[kani::unwind(5)]
     fn minimum_valid_capacity() {
         let (available, high) = fixture();
         check_constructor::<1, 3>(available, high);
