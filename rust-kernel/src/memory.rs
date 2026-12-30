@@ -29,22 +29,30 @@ impl Region {
 /// Entries other than kinds 0 and 5 may overlap; this is not a disjoint
 /// partition. Construction checks the count, not whether selection validated it.
 pub struct BootMapSnapshot {
-    regions: [Region; MAX_BOOT_REGIONS],
-    count: usize,
+    regions: &'static [Region],
 }
 
 impl BootMapSnapshot {
+    pub fn from_retained(regions: &'static [Region]) -> Option<Self> {
+        if regions.is_empty() || regions.len() > MAX_BOOT_REGIONS {
+            return None;
+        }
+        Some(Self { regions })
+    }
+
     /// Retain only the copied entries; reject malformed lengths before slicing.
     /// This does not independently validate the region values or provenance.
+    #[cfg(test)]
     pub fn from_copied_entries(regions: [Region; MAX_BOOT_REGIONS], count: usize) -> Option<Self> {
         if count == 0 || count > MAX_BOOT_REGIONS {
             return None;
         }
-        Some(Self { regions, count })
+        let leaked: &'static [Region; MAX_BOOT_REGIONS] = Box::leak(Box::new(regions));
+        Self::from_retained(&leaked[..count])
     }
 
     pub fn regions(&self) -> &[Region] {
-        &self.regions[..self.count]
+        self.regions
     }
 }
 

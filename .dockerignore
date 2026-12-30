@@ -1,0 +1,12 @@
+.git
+.claude
+.gemini
+.agents
+.remember
+.serena
+build
+**/target
+**/*.iso
+**/*.log
+research/**/.check-logs
+research/**/.tools
