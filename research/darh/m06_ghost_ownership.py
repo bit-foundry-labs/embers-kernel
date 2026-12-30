@@ -2,6 +2,7 @@
 """Independent offline ownership oracle for the captured default M06 boot path."""
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -92,10 +93,16 @@ def raw_map(z, prefix, report, serial):
 
     request = report["roles"]["embers_rust_kernel::boot_memory::MEMORY_MAP_REQUEST"]
     require(len(request) == 1 and request[0]["size"] == 48, "unsupported request geometry")
-    req = raw[request[0]["pa"], 48]
-    response_va = struct.unpack_from("<Q", req, 40)[0]
-    _, count, pointer_va = struct.unpack("<QQQ", read(response_va, 24))
-    require(0 < count <= 128, "bad raw count")
+    req_key = (request[0]["pa"], 48)
+    require(req_key in raw, "missing raw request")
+    req = raw[req_key]
+    req_words = struct.unpack("<6Q", req)
+    require(req_words[:5] == (0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+                              0x67cf3d9d378a806f, 0xe304acdfc50c3c62, 0),
+            "bad memory-map request header")
+    response_va = req_words[5]
+    rev, count, pointer_va = struct.unpack("<QQQ", read(response_va, 24))
+    require(rev == 0 and 0 < count <= 128, "bad raw header")
     pointers = struct.unpack(f"<{count}Q", read(pointer_va, count * 8))
     require(len(set(pointers)) == count, "duplicate raw pointer")
     entries = [struct.unpack("<QQQ", read(p, 24)) for p in pointers]
@@ -173,7 +180,64 @@ def boundary_controls():
             [("adjacent owner", start - 1, 1)])
     expect_reject(lambda: compare([valid], observed, claims, MIN_PAGES - 2,
                                   [("partial owner", start - 1, 2)]))
-    print("boundary: 8 negative controls; 6 positive controls")
+    # Reclaimable/non-usable overlap must fail, non-{0,5} overlap may pass,
+    # and >128 regions or boolean bounds must be rejected.
+    reclaim = (start + (MIN_PAGES + 1) * PAGE, PAGE, 5)
+    nonusable_a = (start + (MIN_PAGES + 2) * PAGE, PAGE, 1)
+    nonusable_b = (nonusable_a[0], PAGE, 2)
+    expect_reject(lambda: expected_pool([valid, reclaim, (reclaim[0], PAGE, 1)]))
+    expect_reject(lambda: expected_pool([valid] + [(0x10000 + i * PAGE, 1, 1) for i in range(128)]))
+    expect_reject(lambda: interval(True, PAGE))
+    require(expected_pool([valid, nonusable_a, nonusable_b]) == expected,
+            "non-usable overlap altered selection")
+    print("boundary: 11 negative controls; 7 positive controls")
+
+
+def raw_map_controls():
+    """Verify raw_map request/response parsing without external archives."""
+    offset = 0xffff800000000000
+    req_pa, resp_pa, ptrs_pa, ent0_pa, ent1_pa = (0x2000, 0x3000, 0x4000, 0x5000, 0x5020)
+    req_id = (0xc7b1dd30df4c8b88, 0x0a82e883a194f07b, 0x67cf3d9d378a806f, 0xe304acdfc50c3c62, 0)
+    boot_map = [dict(base=MINIMUM, length=32 * PAGE, kind=0),
+                dict(base=MINIMUM + 32 * PAGE, length=PAGE, kind=5)]
+
+    def make_zip(bad_req=None, resp_rev=0, ptrs=None, count=2, extra_ents=()):
+        records = [
+            dict(pa=req_pa, size=48, hex=struct.pack("<6Q", *(bad_req or req_id), offset + resp_pa).hex()),
+            dict(pa=resp_pa, size=24, hex=struct.pack("<QQQ", resp_rev, count, offset + ptrs_pa).hex()),
+            dict(pa=ptrs_pa, size=count * 8, hex=struct.pack(f"<{count}Q", *(ptrs or [offset + ent0_pa, offset + ent1_pa])).hex()),
+            dict(pa=ent0_pa, size=24, hex=struct.pack("<QQQ", boot_map[0]["base"], boot_map[0]["length"], boot_map[0]["kind"]).hex()),
+            dict(pa=ent1_pa, size=24, hex=struct.pack("<QQQ", boot_map[1]["base"], boot_map[1]["length"], boot_map[1]["kind"]).hex()),
+            *extra_ents,
+        ]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("p/metadata-reads.jsonl", "\n".join(json.dumps(r) for r in records) + "\n")
+        buf.seek(0)
+        return zipfile.ZipFile(buf)
+
+    report = dict(
+        roles={"embers_rust_kernel::boot_memory::MEMORY_MAP_REQUEST": [dict(pa=req_pa, size=48)]},
+        boot_map=boot_map,
+    )
+    serial = f"ADDRESS: HHDM offset = 0x{offset:016x}\n"
+    with make_zip() as z:
+        assert raw_map(z, "p/", report, serial) == [(r["base"], r["length"], r["kind"]) for r in boot_map]
+        altered = dict(report, boot_map=[dict(boot_map[0], kind=1), boot_map[1]])
+        expect_reject(lambda: raw_map(z, "p/", altered, serial))
+    dup_report = dict(report, boot_map=[boot_map[0], boot_map[0]])
+    many_ents = [dict(pa=0x6000 + 24 * i, size=24, hex=struct.pack("<QQQ", MINIMUM, PAGE, 1).hex())
+                 for i in range(129)]
+    many_report = dict(report, boot_map=[dict(base=MINIMUM, length=PAGE, kind=1)] * 129)
+    for bad, rep in (
+        (make_zip(bad_req=(req_id[0] ^ 1, *req_id[1:])), report),
+        (make_zip(resp_rev=1), report),
+        (make_zip(ptrs=[offset + ent0_pa, offset + ent0_pa]), dup_report),
+        (make_zip(ptrs=[offset + e["pa"] for e in many_ents], count=129, extra_ents=many_ents), many_report),
+    ):
+        with bad as z:
+            expect_reject(lambda: raw_map(z, "p/", rep, serial))
+    print("raw_map: 1 positive control; 5 negative controls (synthetic archive)")
 
 
 def self_test():
@@ -186,6 +250,7 @@ def self_test():
     # A large later region cannot displace the lowest sufficient interval.
     assert expected_pool(regions + [(start + 64 * PAGE, 64 * PAGE, 0)]) == pool[:2]
     assert expected_pool(list(reversed(regions))) == pool[:2]
+    raw_map_controls()
     print("synthetic: 12 negative controls; adjacent/reordered/later-region positives")
 
 
