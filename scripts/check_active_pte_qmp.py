@@ -99,6 +99,9 @@ def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physica
     size = field("BOOTSTACK: installed state bytes = ")
     for rsp in (serial_bsp_rsp(text), post, paused_rsp):
         check(rsp % 8 == 0 and base + 8 <= rsp <= entry, "RSP outside minimum stack")
+    # Containment only. A follow-up could match state and size against the
+    # KERNEL_STATE symbol (and the map against BOOT_MAP_STORAGE) to pin the
+    # exact objects rather than any extent inside the RW load.
     check(len(loads) == 3 and loads[2]["flags"] == 6,
           "installed state needs an RX/R/RW load inventory")
     rw_start = loads[2]["vaddr"]
@@ -656,6 +659,21 @@ def self_test() -> None:
     rejected(lambda: probe(loads=state_loads[:2]), "RX/R/RW load inventory")
     rejected(lambda: probe(loads=[*state_loads[:2], {**state_loads[2], "flags": 4}]),
              "RX/R/RW load inventory")
+    top = start + 65536
+    wide = [*state_loads[:2], {"vaddr": start - PAGE, "memsz": 65536 + 2 * PAGE, "flags": 6}]
+    for state, size, loads, reason in (
+        (start - 0x230, 0x230, wide, None),
+        (top, 0x230, wide, None),
+        (start - 0x22f, 0x230, wide, "overlaps bootstrap stack"),
+        (top - 1, 0x230, wide, "overlaps bootstrap stack"),
+        (start - PAGE, 65536 + 2 * PAGE, wide, "overlaps bootstrap stack"),
+        (rw_va, 0x230, [*state_loads, state_loads[2]], "RX/R/RW load inventory"),
+    ):
+        case = lambda: probe(edited(state=state, size=size), loads=loads)
+        if reason is None:
+            check(case()[4:] == (state, size), f"state at 0x{state:x} rejected")
+        else:
+            rejected(case, reason)
     overlapping = [*state_loads[:2], {"vaddr": start, "memsz": 65536, "flags": 6}]
     rejected(lambda: probe(edited(state=entry - 1024, size=0x230), loads=overlapping),
              "overlaps bootstrap stack")

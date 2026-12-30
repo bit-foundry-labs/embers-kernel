@@ -15,7 +15,11 @@ pub struct StateSlot<const N: usize> {
     value: UnsafeCell<MaybeUninit<KernelState<N>>>,
 }
 
-unsafe impl<const N: usize> Sync for StateSlot<N> {}
+// SAFETY: Both fields are private and the flag is never cleared, so only the
+// install call that wins the compare_exchange touches `value`, and it hands out
+// the one reference. That reference may be taken on any thread, which moves the
+// state across threads, hence the Send bound.
+unsafe impl<const N: usize> Sync for StateSlot<N> where KernelState<N>: Send {}
 
 impl<const N: usize> StateSlot<N> {
     pub const fn empty() -> Self {
@@ -30,6 +34,9 @@ impl<const N: usize> StateSlot<N> {
         self.installed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
+        // SAFETY: Winning the exchange above happens once per slot, so this is
+        // the only write and the returned &'static mut is the only reference.
+        // The slot starts uninitialized, so write drops nothing.
         Some(unsafe { (*self.value.get()).write(state) })
     }
 }
@@ -111,5 +118,17 @@ mod tests {
         assert_eq!(next.start, first.start + 2 * PAGE_BYTES);
         assert_eq!(state.reservation(0), Some(first));
         assert_eq!(state.reservation(1), Some(next));
+    }
+
+    #[test]
+    fn second_install_is_rejected_and_first_state_is_kept() {
+        static SLOT: StateSlot<2> = StateSlot::empty();
+        let installed = SLOT.install(initialize()).unwrap();
+        let first = installed.reservation(0).unwrap();
+        let next = installed.reserve(1, 2).unwrap();
+        assert!(SLOT.install(initialize()).is_none());
+        assert_eq!(installed.boot_regions().len(), 2);
+        assert_eq!(installed.reservation(0), Some(first));
+        assert_eq!(installed.reservation(1), Some(next));
     }
 }
