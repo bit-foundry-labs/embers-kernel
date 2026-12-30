@@ -277,6 +277,20 @@ pub extern "C" fn kernel_entry(#[cfg(feature = "transition-stack-smoke")] entry_
     #[cfg(not(feature = "transition-stack-smoke"))]
     let (frames, boot_map) = check_boot_memory();
     let state = kernel_state::KernelState::new(frames, boot_map);
+    #[cfg(feature = "transition-stack-smoke")]
+    {
+        // Materializing this local can change the optimized frame. Observe the
+        // instrumented build before the move, never infer the callee's layout.
+        let state_ref = core::hint::black_box(&state);
+        let post_init_rsp = paging_mode::sample_active_context().observed_rsp;
+        serial_write("BOOTSTACK: post-init RSP = ");
+        serial_write_hex(post_init_rsp);
+        serial_write("\nBOOTSTACK: local state base = ");
+        serial_write_hex(core::ptr::from_ref(state_ref).addr() as u64);
+        serial_write("\nBOOTSTACK: local state bytes = ");
+        serial_write_hex(core::mem::size_of_val(state_ref) as u64);
+        serial_write("\n");
+    }
     run_kernel(state)
 }
 
