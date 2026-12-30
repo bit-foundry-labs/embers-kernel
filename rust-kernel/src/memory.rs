@@ -362,6 +362,10 @@ mod tests {
         copied[1] = region(0x400000, PAGE_BYTES, 2);
         assert_eq!(snapshot.regions(), &[usable, reserved]);
         assert_eq!(snapshot.regions().get(2), None);
+        assert!(BootMapSnapshot::from_retained(&[]).is_none());
+        let oversized: &'static [Region] =
+            Box::leak(Box::new([Region::EMPTY; MAX_BOOT_REGIONS + 1]));
+        assert!(BootMapSnapshot::from_retained(oversized).is_none());
         assert!(BootMapSnapshot::from_copied_entries(copied, 0).is_none());
         assert!(BootMapSnapshot::from_copied_entries(copied, MAX_BOOT_REGIONS + 1).is_none());
         assert_eq!(

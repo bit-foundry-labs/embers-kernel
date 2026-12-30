@@ -43,9 +43,13 @@ static mut MEMORY_MAP_REQUEST: LimineMemoryMapRequest = LimineMemoryMapRequest {
 };
 
 struct BootMapStorage(UnsafeCell<[Region; MAX_BOOT_REGIONS]>);
+
+// SAFETY: `BOOT_MAP_STORAGE` is private to this module; only the execution that
+// wins `claim_boot_pool_permit()` mutates it during BSP-only early boot, and
+// callers afterward only observe an immutable `&'static [Region]` slice.
 unsafe impl Sync for BootMapStorage {}
 
-// boot map copy, in .bss so it stays off the limine stack
+// Retain the copied boot map in `.bss` so it stays off the inherited stack.
 static BOOT_MAP_STORAGE: BootMapStorage =
     BootMapStorage(UnsafeCell::new([Region::EMPTY; MAX_BOOT_REGIONS]));
 
@@ -86,6 +90,10 @@ pub fn initial_frame_pool() -> Result<BootPoolSelection, BootMapError> {
     }
 
     // Fixed maximum prevents unbounded parsing and boot stack growth.
+    // SAFETY: `claim_boot_pool_permit()` succeeded above via an atomic one-shot
+    // gate, so this is the sole mutable access to `BOOT_MAP_STORAGE` across the
+    // kernel lifetime and no shared reference exists yet; any error below drops
+    // the permit without re-enabling mutable access.
     let regions: &'static mut [Region; MAX_BOOT_REGIONS] =
         unsafe { &mut *BOOT_MAP_STORAGE.0.get() };
     for (index, slot) in regions[..count].iter_mut().enumerate() {
@@ -105,12 +113,14 @@ pub fn initial_frame_pool() -> Result<BootPoolSelection, BootMapError> {
         };
     }
 
+    // End exclusive mutable access after copying; later selection and retention
+    // only read the initialized prefix through `&'static [Region]`.
+    let regions: &'static [Region] = regions;
+    let retained = &regions[..count];
     // Validate and select using the same copied entries before retaining
     // them. We never keep references into bootloader-owned response memory.
-    let pool = select_boot_pool(permit, &regions[..count], REQUIRED_BOOT_PAGES)
+    let pool = select_boot_pool(permit, retained, REQUIRED_BOOT_PAGES)
         .map_err(BootMapError::InvalidMap)?;
-    let regions: &'static [Region] = regions;
-    let map =
-        BootMapSnapshot::from_retained(&regions[..count]).ok_or(BootMapError::InvalidCount)?;
+    let map = BootMapSnapshot::from_retained(retained).ok_or(BootMapError::InvalidCount)?;
     Ok(BootPoolSelection { pool, map })
 }

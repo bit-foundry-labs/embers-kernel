@@ -15,6 +15,10 @@ pub struct StateSlot<const N: usize> {
     value: UnsafeCell<MaybeUninit<KernelState<N>>>,
 }
 
+// SAFETY: `installed` synchronizes writes to `value` via `AcqRel`/`Acquire`
+// `compare_exchange`, so at most one caller ever accesses `value` and obtains
+// the unique `&'static mut KernelState<N>`. `KernelState<N>` is `Send`, and
+// `StateSlot` provides no other reader and no `Drop` touching `value`.
 unsafe impl<const N: usize> Sync for StateSlot<N> {}
 
 impl<const N: usize> StateSlot<N> {
@@ -30,6 +34,9 @@ impl<const N: usize> StateSlot<N> {
         self.installed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
+        // SAFETY: Winning `compare_exchange(false, true, ...)` guarantees
+        // exclusive access to `self.value` for `self`'s `'static` lifetime
+        // because `installed` and `value` are private and never reset.
         Some(unsafe { (*self.value.get()).write(state) })
     }
 }
@@ -111,5 +118,14 @@ mod tests {
         assert_eq!(next.start, first.start + 2 * PAGE_BYTES);
         assert_eq!(state.reservation(0), Some(first));
         assert_eq!(state.reservation(1), Some(next));
+    }
+
+    #[test]
+    fn state_slot_installs_once_and_rejects_second_install() {
+        let slot: &'static StateSlot<2> = Box::leak(Box::new(StateSlot::empty()));
+        let first = slot.install(initialize()).expect("first install succeeds");
+        let extra = first.reserve(1, 2).unwrap();
+        assert!(slot.install(initialize()).is_none());
+        assert_eq!(first.reservation(1), Some(extra));
     }
 }

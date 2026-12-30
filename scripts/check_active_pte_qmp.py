@@ -656,6 +656,19 @@ def self_test() -> None:
     rejected(lambda: probe(loads=state_loads[:2]), "RX/R/RW load inventory")
     rejected(lambda: probe(loads=[*state_loads[:2], {**state_loads[2], "flags": 4}]),
              "RX/R/RW load inventory")
+    rejected(lambda: probe(loads=[*state_loads, {**state_loads[2], "vaddr": rw_va + 2 * PAGE}]),
+             "RX/R/RW load inventory")
+    spanning_rw = [*state_loads[:2], {"vaddr": start - PAGE, "memsz": 65536 + 2 * PAGE, "flags": 6}]
+    check(probe(edited(state=start - 0x230, size=0x230), loads=spanning_rw)
+          == (entry, start, 17, 4096, start - 0x230, 0x230),
+          "touching low stack bound rejected")
+    check(probe(edited(state=entry + 8, size=0x230), loads=spanning_rw)
+          == (entry, start, 17, 4096, entry + 8, 0x230),
+          "touching high stack bound rejected")
+    rejected(lambda: probe(edited(state=start - 0x22f, size=0x230), loads=spanning_rw),
+             "overlaps bootstrap stack")
+    rejected(lambda: probe(edited(state=entry + 7, size=1), loads=spanning_rw),
+             "overlaps bootstrap stack")
     overlapping = [*state_loads[:2], {"vaddr": start, "memsz": 65536, "flags": 6}]
     rejected(lambda: probe(edited(state=entry - 1024, size=0x230), loads=overlapping),
              "overlaps bootstrap stack")
