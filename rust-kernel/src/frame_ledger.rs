@@ -3,9 +3,18 @@
 //! This is not a capability system, a page-table manager or proof of DMA
 //! quiescence. Once quarantined, a frame can NEVER be recycled by this type.
 //! The trusted kernel must separately enforce CPU/IOMMU mapping permissions.
+#[cfg(feature = "boot-ownership-smoke")]
+use crate::frame_registry::{TransactionError, TransactionalFrameAllocator};
+#[cfg(test)]
 use crate::memory::FramePool;
+#[cfg(feature = "boot-ownership-smoke")]
+use crate::memory::PAGE_BYTES;
 
 pub const MAX_LEDGER_FRAMES: usize = 32;
+
+/// Numeric owner label for the retained smoke backing, not a capability.
+#[cfg(feature = "boot-ownership-smoke")]
+pub const SMOKE_BACKING_OWNER: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OwnerId(u32);
@@ -56,12 +65,15 @@ impl Slot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LedgerError {
     InvalidCapacity,
+    #[cfg(test)]
     InsufficientFrames,
     Exhausted,
     InvalidToken,
     WrongOwner,
     Quarantined,
     GenerationExhausted,
+    #[cfg(feature = "boot-ownership-smoke")]
+    BackingReservation(TransactionError),
 }
 
 /// A fixed array of *distinct* frames claimed from M04's monotonic pool.
@@ -76,9 +88,10 @@ pub struct FrameLedger<const N: usize> {
 }
 
 impl<const N: usize> FrameLedger<N> {
-    /// Claim N frames from the monotonically advancing pool. Check capacity
-    /// and remaining frames first, avoiding partial consumption on failures.
+    /// Host fixture: claim N frames from the monotonically advancing pool.
+    /// Check capacity and remaining frames first, avoiding partial consumption on failures.
     /// Identity is distinct only when the source pool never reissues frames.
+    #[cfg(test)]
     pub fn from_pool(pool: &mut FramePool) -> Result<Self, LedgerError> {
         if N == 0 || N > MAX_LEDGER_FRAMES {
             return Err(LedgerError::InvalidCapacity);
@@ -96,6 +109,30 @@ impl<const N: usize> FrameLedger<N> {
         // This identity is NOT globally unique across overlapping FramePools.
         let ledger_id = slots[0].physical;
         Ok(Self { ledger_id, slots })
+    }
+
+    /// Reserve all backing through the single persistent allocator before
+    /// creating the smoke ledger. No unregistered pool access or release.
+    /// The record covers the backing even after the temporary ledger drops.
+    #[cfg(feature = "boot-ownership-smoke")]
+    pub fn from_allocator<const M: usize>(
+        allocator: &mut TransactionalFrameAllocator<M>,
+    ) -> Result<Self, LedgerError> {
+        if N == 0 || N > MAX_LEDGER_FRAMES {
+            return Err(LedgerError::InvalidCapacity);
+        }
+        let backing = allocator
+            .reserve(N as u64, SMOKE_BACKING_OWNER)
+            .map_err(LedgerError::BackingReservation)?;
+        let mut slots = [Slot::EMPTY; N];
+        for (index, slot) in slots.iter_mut().enumerate() {
+            // The transactional reservation checked the complete extent.
+            slot.physical = backing.start + index as u64 * PAGE_BYTES;
+        }
+        Ok(Self {
+            ledger_id: backing.start,
+            slots,
+        })
     }
 
     /// Assign the lowest available slot deterministically to an owner.
@@ -132,6 +169,19 @@ impl<const N: usize> FrameLedger<N> {
         self.require_owned(token, caller)?;
         self.slots[token.slot].state = SlotState::Quarantined;
         Ok(())
+    }
+
+    /// Read-only diagnostic of the actual slot, not an access token.
+    /// Quarantined slots no longer carry an active owner.
+    #[cfg(feature = "boot-ownership-smoke")]
+    pub fn smoke_slot(&self, index: usize) -> Option<(u64, u64, &'static str, u32)> {
+        let slot = self.slots.get(index)?;
+        let (status, owner) = match slot.state {
+            SlotState::Available => ("available", 0),
+            SlotState::Owned(owner) => ("owned", owner.0),
+            SlotState::Quarantined => ("quarantined", 0),
+        };
+        Some((slot.physical, slot.generation, status, owner))
     }
 
     pub fn available_count(&self) -> usize {

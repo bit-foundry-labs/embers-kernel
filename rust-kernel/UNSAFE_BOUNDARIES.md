@@ -24,6 +24,15 @@ The current execution model is one bootstrap CPU (BSP), CPL0, interrupts disable
 | [`boot_memory.rs::initial_frame_pool`](src/boot_memory.rs) | Limine is the sole writer before handoff and supplies a stable, correctly aligned, initialized, mapped response struct; `read_volatile` does **not** validate pointer provenance. | Null response, zero/excessive count, null entry and malformed region *values* return errors; a nonnull dangling/unmapped pointer can still cause undefined behavior or a CPU fault before the value checks. | M04 host tests cover copied region validation; QEMU validates a normal Limine map. **Untested:** malicious/dangling response pointers, concurrent bootloader mutation and post-CR3 mapping lifetime. |
 | [`boot_memory.rs` pointer-array walk](src/boot_memory.rs) | Limine's `entries` pointer references at least the bounded `entry_count` valid, aligned pointers; each nonnull entry references an initialized `LimineMemoryMapEntry` with the expected ABI. | Count is bounded at 128, but this cannot establish that the pointed-to bytes are allocated or readable. Bad pointers can violate Rust safety before `choose_pool` runs. | M04 QEMU with an ordinary map; pure-Rust region tests. **Untested:** corrupted pointer array, ABI mismatch, pointer aliasing and transient mappings. |
 
+## Static boot-state storage (merged #155, follow-up #161)
+
+This delta was checked against main at `b7c65b8c659604c442260c76fb48a904a930dbf6`; it is not a fresh comprehensive unsafe audit.
+
+| Site | Required invariant | Risk and limits | Evidence |
+| --- | --- | --- | --- |
+| [`boot_memory.rs::BootMapStorage` and `initial_frame_pool`](src/boot_memory.rs) | Private `UnsafeCell` array; the irreversible boot-pool permit has exactly one winner, creates the only mutable reference, gives it up even on early error, and later exposes only an immutable static slice. | A second writer or mapping loss could violate aliasing or invalidate references. The permit does not authenticate Limine pointers, establish physical frame authority, or prove replacement mappings. | #155/#161 retained-slice bounds and QEMU checks. |
+| [`kernel_state.rs::StateSlot::install`](src/kernel_state.rs) | Private `UnsafeCell<MaybeUninit<KernelState<N>>>`; atomic `compare_exchange` never resets; only the winner writes and obtains the sole static mutable reference. `Sync` requires `KernelState<N>: Send`; no other reader or drop accesses the slot. | Reset, competing access, aliasing or remapping live storage would invalidate the safety argument. Second install rejects; no reclamation or inter-core runtime protocol is established. | #155 one-shot rejection test, #161 QMP extent boundaries; installed-state writable LOAD containment is not an exact object/lifetime proof. |
+
 ## Newer research and unsafe sites (post-PR #41)
 
 | Site | Assumption and obligation | Failure mode / unresolved risk | Existing evidence and missing tests |
