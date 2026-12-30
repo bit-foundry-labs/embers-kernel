@@ -154,16 +154,20 @@ impl FramePool {
         let bytes = pages
             .checked_mul(PAGE_BYTES)
             .ok_or(ReservationError::AddressOverflow)?;
-        let reservation_end = next
-            .checked_add(bytes)
+        // A representable request that exceeds the pool is exhaustion even
+        // near u64::MAX. An admitted extent cannot overflow next + bytes.
+        let available = end
+            .checked_sub(next)
             .ok_or(ReservationError::AddressOverflow)?;
-        if reservation_end > end {
+        if bytes > available {
             return Err(ReservationError::InsufficientFrames);
         }
         Ok(FrameRun { start: next, pages })
     }
 
     /// Validate a nonempty consecutive reservation without advancing the pool.
+    /// Error precedence: zero pages, byte-count overflow, invalid pool bounds,
+    /// then insufficient frames. Capacity is checked before address addition.
     pub fn preview_contiguous(&self, pages: u64) -> Result<FrameRun, ReservationError> {
         Self::checked_run(self.next, self.end, pages)
     }
@@ -629,6 +633,37 @@ mod tests {
         }
         assert_eq!(pool.claim(), Some(0x102000));
         assert_eq!(pool.remaining(), 0);
+    }
+
+    #[test]
+    fn reservation_errors_are_independent_of_numeric_address_domain() {
+        let high = (u64::MAX & !(PAGE_BYTES - 1)) - 2 * PAGE_BYTES;
+        for base in [MIN_PHYSICAL_ADDRESS, high] {
+            let mut pool = choose_pool(&[region(base, 2 * PAGE_BYTES, 0)], 1).unwrap();
+            for (pages, expected) in [
+                (0, ReservationError::ZeroPages),
+                (u64::MAX / PAGE_BYTES + 1, ReservationError::AddressOverflow),
+                (3, ReservationError::InsufficientFrames),
+                (u64::MAX / PAGE_BYTES, ReservationError::InsufficientFrames),
+            ] {
+                assert_eq!(pool.preview_contiguous(pages), Err(expected));
+                assert_eq!(pool.reserve_contiguous(pages), Err(expected));
+                assert_eq!(pool.remaining(), 2);
+                assert_eq!(pool.next, base);
+            }
+            let run = pool.reserve_contiguous(2).unwrap();
+            assert_eq!(run.address_at(1), Some(base + PAGE_BYTES));
+            assert_eq!(pool.next, base + 2 * PAGE_BYTES);
+            assert_eq!(pool.remaining(), 0);
+            for (pages, expected) in [
+                (0, ReservationError::ZeroPages),
+                (1, ReservationError::InsufficientFrames),
+                (u64::MAX / PAGE_BYTES + 1, ReservationError::AddressOverflow),
+            ] {
+                assert_eq!(pool.reserve_contiguous(pages), Err(expected));
+                assert_eq!(pool.next, pool.end);
+            }
+        }
     }
 
     #[test]

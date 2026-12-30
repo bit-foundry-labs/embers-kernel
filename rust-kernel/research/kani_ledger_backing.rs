@@ -53,19 +53,14 @@ fn check_constructor<const N: usize, const M: usize>(available: u8, high: bool) 
     assert_eq!(frames.remaining_pages(), pages);
 
     // Derive expected behavior from the fixture and contract, not the result.
-    // Pool arithmetic precedes the capacity and registry checks. In the high
-    // fixture the exclusive end is the last aligned u64 address, so requesting
-    // even one extra page crosses the u64 limit; the low fixture cannot overflow.
+    // Invalid ledger capacity precedes the pool checks. These small capacities
+    // cannot overflow the byte count; exhaustion precedes address addition in
+    // both domains, then registry capacity is checked.
     let expected_error = if N == 0 || N > 32 {
         Some(LedgerError::InvalidCapacity)
     } else if N as u64 > pages {
-        let reason = if high {
-            ReservationError::AddressOverflow
-        } else {
-            ReservationError::InsufficientFrames
-        };
         Some(LedgerError::BackingReservation(TransactionError::Pool(
-            reason,
+            ReservationError::InsufficientFrames,
         )))
     } else if M == 1 {
         Some(LedgerError::BackingReservation(TransactionError::Registry(
@@ -205,7 +200,7 @@ mod verification {
 
     #[kani::proof]
     #[kani::unwind(10)]
-    fn eight_frame_high_overflow() {
+    fn eight_frame_high_exhaustion() {
         let available: u8 = kani::any();
         kani::assume(available < 8);
         kani::cover!(available == 0);

@@ -364,6 +364,52 @@ mod tests {
     }
 
     #[test]
+    fn transactional_pool_errors_preserve_all_records_at_low_and_high_addresses() {
+        let high = (u64::MAX & !(PAGE_BYTES - 1)) - 4 * PAGE_BYTES;
+        for base in [MIN_PHYSICAL_ADDRESS, high] {
+            let pool = choose_pool(
+                &[Region {
+                    base,
+                    length: 4 * PAGE_BYTES,
+                    kind: USABLE_KIND,
+                }],
+                1,
+            )
+            .unwrap();
+            let mut allocator =
+                TransactionalFrameAllocator::<2>::with_boot_reservation(pool).unwrap();
+            let boot = allocator.reservation(0);
+            for (pages, expected) in [
+                (0, ReservationError::ZeroPages),
+                (3, ReservationError::InsufficientFrames),
+                (u64::MAX / PAGE_BYTES + 1, ReservationError::AddressOverflow),
+            ] {
+                // Pool validation precedes the invalid owner check.
+                assert_eq!(
+                    allocator.reserve(pages, 0),
+                    Err(TransactionError::Pool(expected))
+                );
+                assert_eq!(allocator.remaining_pages(), 2);
+                assert_eq!(allocator.registry.count(), 1);
+                assert_eq!(allocator.reservation(0), boot);
+                assert_eq!(allocator.reservation(1), None);
+            }
+            let tail = allocator.reserve(2, 2).unwrap();
+            assert_eq!(tail.start, base + 2 * PAGE_BYTES);
+            assert_eq!(tail.pages, 2);
+            // Pool exhaustion also precedes the now-full registry.
+            assert_eq!(
+                allocator.reserve(1, 2),
+                Err(TransactionError::Pool(ReservationError::InsufficientFrames))
+            );
+            assert_eq!(allocator.remaining_pages(), 0);
+            assert_eq!(allocator.registry.count(), 2);
+            assert_eq!(allocator.reservation(0), boot);
+            assert_eq!(allocator.reservation(1), Some(tail));
+        }
+    }
+
+    #[test]
     fn transactional_overlap_rejection_does_not_advance_pool() {
         let mut allocator = TransactionalFrameAllocator::<2>::new(pool(4));
         allocator.registry.reserve(0x100000, 1, 9).unwrap();
