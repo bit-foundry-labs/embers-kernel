@@ -27,7 +27,7 @@ We're investigating what the kernel should control when applications and AI agen
 | QEMU, paging or adversarial tests | [DARH research](research/darh/README.md), [#164](https://github.com/bit-foundry-labs/embers-kernel/issues/164), [contributor draft #163](https://github.com/bit-foundry-labs/embers-kernel/pull/163) | Audit evidence capture and bind the raw map, initial claims, temporary ledger, retained registry and protected-role inventory to one independently established launch identity. |
 | OS architecture | [#110, Section D](https://github.com/bit-foundry-labs/embers-kernel/issues/110#d-hardware-writing-gate-blockers-remain-until-demonstrated-reviewed-and-approved), [paging contract](docs/PAGING_TRANSITION_V1.md) | Pick one live object (code, stack, allocator or exception state) and identify what must remain mapped under both roots. |
 
-#149, #155, #161, #152 and #162 are merged; #160 was superseded with unique coverage preserved and #158 is closed. #150 and #151 are now integrated as host research, not privileged implementation. Contributor draft #163 extends the same-launch comparison with synthetic tests; CI integration and review remain pending. Independent specialist review is tracked in [#164](https://github.com/bit-foundry-labs/embers-kernel/issues/164), and [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) remains the open safety gate.
+#149, #155, #161, #152 and #162 are merged; #160 was superseded with unique coverage preserved and #158 is closed. #150 and #151 are now integrated as host research, not privileged implementation. Contributor draft #163 extends the same-launch comparison with synthetic tests; CI integration and review remain pending. Open [#165](https://github.com/bit-foundry-labs/embers-kernel/pull/165) complements it with a host-only QMP lifecycle rehearsal to detect resets and other continuity failures that a VM UUID alone cannot distinguish. Independent specialist review is tracked in [#164](https://github.com/bit-foundry-labs/embers-kernel/issues/164), and [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) remains the open safety gate.
 
 A useful first contribution can be a small source review, a reproducible test or a correction to an assumption. Share the result on the relevant PR or [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110). Use QEMU, not physical hardware. No privileged page-table writes, CR3 changes, stack switches or frame reclamation are authorized.
 
@@ -103,7 +103,7 @@ These are emulator observations. The full exception suite under UEFI, Secure Boo
 
 ### Latest M06 review evidence (December 30)
 
-The kernel still uses Limine's page tables. These merged changes and the contributor draft are distinct evidence layers. Copilot's reviews of #150/#151 supported research-only integration; independent human review remains outstanding. Crichalchemist's independent reviews added targeted validation and reproduction evidence; CI success is not formal approval or a hardware proof.
+The kernel still uses Limine's page tables. These merged changes and open research proposals are distinct evidence layers. Copilot's reviews of #150/#151 supported research-only integration; independent human review remains outstanding. Crichalchemist's independent reviews added targeted validation and reproduction evidence; CI success is not formal approval or a hardware proof.
 
 | Review candidate and exact revision | Evidence | Remaining question |
 | --- | --- | --- |
@@ -113,6 +113,8 @@ The kernel still uses Limine's page tables. These merged changes and the contrib
 | [#151](https://github.com/bit-foundry-labs/embers-kernel/pull/151) (merged at [`7cc77a36`](https://github.com/bit-foundry-labs/embers-kernel/commit/7cc77a36cf3ed1b9f17902c6cb3a69b8590f1f88)) | Both sets of five exact-head workflows passed, including [synthetic raw-map oracle CI](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52811503021); Copilot recommended approval. | Independent review and historical archive replay of the revised tool remain outstanding; numeric consistency is not physical ownership. |
 | [#162](https://github.com/bit-foundry-labs/embers-kernel/pull/162) (merged at [`798ba410`](https://github.com/bit-foundry-labs/embers-kernel/commit/798ba41091e719ce37083baf169d9b286b43538d)) | All five exact-head workflows passed, including [memory](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52785083235) and [Kani](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52785083193) low/high classification and rollback proofs. | Independent review of error precedence remains welcome; no change in allocation admission or authority. |
 | [#163](https://github.com/bit-foundry-labs/embers-kernel/pull/163) (open contributor draft) | Retirednewbie's same-launch synthetic model reproduced locally against reconciled #151: 31 foreign-VM and 31 later-boot substitutions rejected; two matched fixtures account for 2 + 8 + 22 = 32 pages. | Integrate tests into CI, reconcile the branch and review. Synthetic identities are not authenticated live capture or an owner ledger. |
+
+| [#165](https://github.com/bit-foundry-labs/embers-kernel/pull/165) (open research PR) | Reported local mocked QMP rehearsal: two positive and 27 negative controls in normal and optimized Python, plus three detected deliberate defects. Legacy framing and active-PTE self-tests passed. | CI and review, live QMP transport and integration into acquisition remain to be established; no guest changes or live capture proof. |
 
 #### A promising reduction in boot stack usage
 
@@ -130,7 +132,7 @@ In #152, the indexed registry scan preserved intended validation order and enabl
 **Next on the critical path:**
 
 1. Independently review the merged DARH models, ABI/stack assumptions and evidence ([#164](https://github.com/bit-foundry-labs/embers-kernel/issues/164)); reproduce static placement and stack high-water at the merged revision.
-2. Review and integrate #163's synthetic same-launch tests, then reconcile live registry backing with the same boot's raw map and protected inventory. Reject mixed, wrong-launch and missing reports; count the eight temporary slots only inside their backing.
+2. Review #163's synthetic same-launch tests and #165's lifecycle rehearsal; establish trusted-host launch identity and continuity before reconciling live registry backing with the same boot's raw map and protected inventory. Reject mixed, wrong-launch and missing reports; count the eight temporary slots only inside their backing.
 3. Establish live-object and exception-state survival under a candidate page-table root, without activating it.
 4. Obtain separate approval before any privileged transition or reclamation.
 
