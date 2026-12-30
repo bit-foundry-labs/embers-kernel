@@ -68,7 +68,16 @@ impl<const N: usize> FrameRegistry<N> {
             .checked_add(bytes)
             .ok_or(RegistryError::AddressOverflow)?;
 
-        for existing in self.entries[..self.count].iter().flatten() {
+        // Traverse the same prefix with one bounded loop rather than nested
+        // iterator adapters. Empty entries are still skipped in order.
+        let entries = &self.entries[..self.count];
+        let mut index = 0;
+        while index < entries.len() {
+            let entry = &entries[index];
+            index += 1;
+            let Some(existing) = entry else {
+                continue;
+            };
             // Every stored reservation passed validate(), including both checked
             // arithmetic operations. Recheck here so future insertion paths
             // cannot silently turn a corrupted invariant into an overflow.
@@ -219,6 +228,21 @@ mod tests {
             );
         }
         assert_eq!(registry.count(), 1);
+    }
+
+    #[test]
+    fn overlap_with_later_record_rejects_without_mutation() {
+        let mut registry = FrameRegistry::<3>::new();
+        let first = registry.reserve(0x100000, 1, 1).unwrap();
+        let later = registry.reserve(0x104000, 2, 2).unwrap();
+        assert_eq!(
+            registry.reserve(0x105000, 1, 3),
+            Err(RegistryError::Overlap)
+        );
+        assert_eq!(registry.count(), 2);
+        assert_eq!(registry.entry(0), Some(first));
+        assert_eq!(registry.entry(1), Some(later));
+        assert_eq!(registry.entry(2), None);
     }
 
     #[test]
