@@ -94,8 +94,15 @@ def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physica
           and canonical_48(base) and canonical_48(top - 1), "invalid entry window")
     check(offset >= 0xffff800000000000 and offset % PAGE == 0
           and offset <= base and top - offset <= PHYSICAL_RAM, "invalid stack HHDM span")
-    for rsp in (serial_bsp_rsp(text), paused_rsp):
+    post = field("BOOTSTACK: post-init RSP = ")
+    state = field("BOOTSTACK: local state base = ")
+    size = field("BOOTSTACK: local state bytes = ")
+    for rsp in (serial_bsp_rsp(text), post, paused_rsp):
         check(rsp % 8 == 0 and base + 8 <= rsp <= entry, "RSP outside minimum stack")
+    # The upper eight bytes are Limine's dummy return slot. Validate the
+    # reported extent without dereferencing the reported state address.
+    check(post <= state < entry and 0 < size <= entry - state,
+          "local state outside live bootstrap stack")
     pages = set()
     for va in segment_probe_points({"vaddr": base, "memsz": top - base}):
         physical, chain = walk_4k_only(root, va, read_word, physical_bits, allow_stack_2m=True)
@@ -106,7 +113,7 @@ def inspect_entry_window(text, entry_state, paused_rsp, root, read_word, physica
     check(read_word(entry - offset) == 0, "invalid Limine return slot")
     check(field("BOOTSTACK: kind-5 pages outside initial pool = ") == len(pages),
           "bootstrap map count differs from walked pages")
-    return entry, base, len(pages)
+    return entry, base, len(pages), top - post, top - state, size
 
 
 def inspect_bsp_stack_samples(early_rsp: int, live_rsp: int,
@@ -525,12 +532,15 @@ def capture_once(cpu, iso, loads, feature_stack, boot, digest, packaged_digest, 
                     print(f"  {label} RSP-8..RSP-1 physical frame=0x{frame:016x}")
                 print("  Point samples ONLY: no stack extent, provenance, or lifetime proof")
             if stack_base is not None:
-                entry, base, pages = inspect_entry_window(
+                entry, base, pages, depth, state_depth, size = inspect_entry_window(
                     text, entry_log.read_text(), register_rsp(registers), root, read_word,
                     physical_bits)
                 print(f"PASS: {cpu} bootstrap minimum window entry={entry:#x} base={base:#x} "
                       f"pages={pages} supervisor RW, HHDM and return slot matched, "
                       f"kind-5 pages outside initial pool={pages}")
+                print(f"  Post-init sample below stack top: RSP={depth} bytes, "
+                      f"KernelState base={state_depth} bytes, size={size} bytes")
+                print("  Instrumented pre-move snapshot only. No peak or reclamation bound.")
                 stack_rights = inspect_feature_stack(
                     stack_base, loads, candidates, root, read_word, physical_bits)
                 rights = ", ".join(
@@ -602,6 +612,9 @@ def self_test() -> None:
     report = ("BOOTSTACK: kind-5 pages outside initial pool = 0x0000000000000011\n"
               f"BOOTSTACK: entry RSP = 0x{entry:016x}\n"
               f"BOOTSTACK: minimum base = 0x{start:016x}\n"
+              f"BOOTSTACK: post-init RSP = 0x{entry - 4088:016x}\n"
+              f"BOOTSTACK: local state base = 0x{entry - 1024:016x}\n"
+              f"BOOTSTACK: local state bytes = 0x0000000000000400\n"
               f"ADDRESS: HHDM offset = 0x{direct:016x}\n"
               f"PAGING: observed BSP RSP = 0x{entry - 32:016x}\n")
     table = {0x1800: 0x2003, 0x2000: 0x3003, 0x3000: 0x4003, entry - direct: 0}
@@ -615,13 +628,26 @@ def self_test() -> None:
     def edited(**values):
         """Replace the named report fields, leaving every other line intact."""
         labels = {"entry": "BOOTSTACK: entry RSP = ", "base": "BOOTSTACK: minimum base = ",
+                  "post": "BOOTSTACK: post-init RSP = ", "state": "BOOTSTACK: local state base = ",
+                  "size": "BOOTSTACK: local state bytes = ",
                   "hhdm": "ADDRESS: HHDM offset = ", "early": "PAGING: observed BSP RSP = "}
         log = report
         for name, value in values.items():
             log = re.sub(re.escape(labels[name]) + "0x[0-9a-f]{16}", f"{labels[name]}0x{value:016x}", log)
         return log
 
-    check(probe() == (entry, start, 17), "wrong bootstrap coverage")
+    expected_window = (entry, start, 17, 4096, 1032, 1024)
+    # Exact end at the return slot is legal. Even one byte into it is not.
+    rejected(lambda: probe(edited(size=1025)), "local state outside")
+    rejected(lambda: probe(edited(size=0)), "local state outside")
+    rejected(lambda: probe(edited(size=(1 << 64) - 1)), "local state outside")
+    rejected(lambda: probe(edited(state=entry - 4089)), "local state outside")
+    rejected(lambda: probe(edited(state=entry)), "local state outside")
+    rejected(lambda: probe(edited(post=start)), "RSP outside")
+    rejected(lambda: probe(edited(post=entry - 1)), "RSP outside")
+    rejected(lambda: probe(report + "BOOTSTACK: local state bytes = 0x0000000000000400\n"),
+             "invalid or duplicated")
+    check(probe() == expected_window, "wrong bootstrap coverage")
     rejected(lambda: probe(report.split("\n", 1)[1]), "invalid or duplicated")
     rejected(lambda: probe(report.replace("0x0000000000000011", "0x0000000000000010")),
              "map count differs")
@@ -638,7 +664,7 @@ def self_test() -> None:
     for table_cell in (0x1800, 0x2000, 0x3000):
         rejected(lambda: probe(words={**table, table_cell: table[table_cell] & ~2}), "supervisor writable")
     # A shim that pushes before the capture reports a lower, still aligned RSP.
-    check(probe(logged=(entry, entry)) == (entry, start, 17), "repeated entry log rejected")
+    check(probe(logged=(entry, entry)) == expected_window, "repeated entry log rejected")
     for logged in ((), (entry + 16,), (entry, entry + 16)):
         rejected(lambda: probe(logged=logged), "captured RSP differs")
     rejected(lambda: probe(report.replace(f"0x{entry:016x}", f"0x{entry:016X}")), "invalid or duplicated")
@@ -822,7 +848,7 @@ def self_test() -> None:
     # A valid huge leaf may have PAT set and must not read a fourth-level table.
     huge = {0x1800: 0x2003, 0x2000: 0x3003, 0x3000: 0x1083,
             entry - direct: 0}
-    check(probe(words=huge) == (entry, start, 17), "wrong huge stack coverage")
+    check(probe(words=huge) == expected_window, "wrong huge stack coverage")
     check(inspect_bsp_stack_samples(entry - 32, entry, root, huge.__getitem__, 40)
           == {"early": (entry - 40 - direct) & ~(PAGE - 1),
               "paused": (entry - 8 - direct) & ~(PAGE - 1)}, "wrong huge RSP backing")
