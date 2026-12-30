@@ -37,6 +37,7 @@ jobs:
           make rust-provenance-test
           make rust-boot-pool-gate-test
           make rust-frame-registry-test
+          python3 scripts/check_ownership_smoke.py --self-test
           (cd rust-kernel && rustfmt --edition 2021 --check research/page_entry.rs research/page_walk.rs tests/page_research_integration.rs)
           (cd rust-kernel && clippy-driver --edition=2021 --test research/page_entry.rs -D warnings -o /tmp/embers-entry-clippy)
           (cd rust-kernel && clippy-driver --edition=2021 --test research/page_walk.rs -D warnings -o /tmp/embers-walk-clippy)
@@ -54,6 +55,19 @@ jobs:
         run: |
           rustfmt --edition=2021 --check research/kani_transactional_allocator.rs
           rustc --edition=2021 research/kani_transactional_allocator.rs -o /tmp/embers-transactional-harness-check
+      - name: Compile and run bounded smoke ledger constructor fixture (not a formal proof)
+        working-directory: rust-kernel
+        run: |
+          rustfmt --edition=2021 --check research/kani_ledger_backing.rs
+          rustc --edition=2021 --cfg 'feature="boot-ownership-smoke"' research/kani_ledger_backing.rs -o /tmp/embers-kani-ledger-check
+          for case in eight min max zero oversized full; do
+            for available in {0..33}; do
+              for domain in low high; do
+                /tmp/embers-kani-ledger-check "$case" "$available" "$domain"
+              done
+            done
+          done
+          echo "PASS: 408 concrete ledger constructor cases"
       - name: Provision QEMU and ISO tools with mirror fallback
         shell: bash
         run: bash scripts/install_qemu_ci.sh
@@ -105,6 +119,7 @@ jobs:
           )
           print("PASS: M05 unique ownership, cross-owner denial and permanent quarantine")
           PY
+          python3 scripts/check_ownership_smoke.py build/m04-serial.log
       - name: Preserve boot and exception evidence
         if: always()
         uses: actions/upload-artifact@v4

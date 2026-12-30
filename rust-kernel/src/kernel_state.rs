@@ -55,6 +55,11 @@ impl<const N: usize> KernelState<N> {
         self.frames.reservation(index)
     }
 
+    #[cfg(feature = "boot-ownership-smoke")]
+    pub fn smoke_remaining_pages(&self) -> u64 {
+        self.frames.remaining_pages()
+    }
+
     #[allow(dead_code)]
     pub fn reserve(
         &mut self,

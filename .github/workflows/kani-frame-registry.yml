@@ -9,6 +9,9 @@ on:
       - "rust-kernel/research/KANI_TRANSACTIONAL_ALLOCATOR.md"
       - "rust-kernel/research/kani_transactional_negative_control.py"
       - "rust-kernel/src/frame_registry.rs"
+      - "rust-kernel/src/frame_ledger.rs"
+      - "rust-kernel/research/kani_ledger_backing.rs"
+      - "rust-kernel/research/kani_ledger_negative_control.py"
       - "rust-kernel/src/memory.rs"
       - ".github/workflows/kani-frame-registry.yml"
 
@@ -21,6 +24,9 @@ on:
       - "rust-kernel/research/KANI_TRANSACTIONAL_ALLOCATOR.md"
       - "rust-kernel/research/kani_transactional_negative_control.py"
       - "rust-kernel/src/frame_registry.rs"
+      - "rust-kernel/src/frame_ledger.rs"
+      - "rust-kernel/research/kani_ledger_backing.rs"
+      - "rust-kernel/research/kani_ledger_negative_control.py"
       - "rust-kernel/src/memory.rs"
       - ".github/workflows/kani-frame-registry.yml"
 
@@ -28,7 +34,7 @@ permissions:
   contents: read
 
 jobs:
-  frame-registry-proof:
+  registry-and-allocator-proofs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -56,3 +62,74 @@ jobs:
         run: |
           set -euo pipefail
           python3 rust-kernel/research/kani_transactional_negative_control.py
+
+  ledger-constructor-proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        harness:
+          - actual_eight_frame_smoke_constructor
+          - eight_frame_high_admission
+          - eight_frame_low_exhaustion
+          - eight_frame_high_overflow
+          - minimum_valid_capacity
+          - zero_capacity_is_atomic
+          - oversized_capacity_is_atomic
+          - full_registry_is_atomic
+    steps:
+      - name: Check out the workflow revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Kani verifier (research job only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+          kani --version
+      - name: Check bounded smoke ledger constructor proof harness
+        shell: bash
+        env:
+          HARNESS: ${{ matrix.harness }}
+        run: |
+          set -euo pipefail
+          RUSTFLAGS='--cfg=feature="boot-ownership-smoke"' kani rust-kernel/research/kani_ledger_backing.rs --harness "$HARNESS"
+
+  ledger-negative-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out the workflow revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Kani verifier (research job only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+          kani --version
+      - name: Confirm Kani detects duplicate ledger backing slots (isolated negative control)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 rust-kernel/research/kani_ledger_negative_control.py
+
+  # Retain the original check name and require all proof jobs to succeed.
+  frame-registry-proof:
+    if: ${{ always() }}
+    needs: [registry-and-allocator-proofs, ledger-constructor-proof, ledger-negative-control]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require all Kani proofs and negative controls
+        shell: bash
+        env:
+          REGISTRY_RESULT: ${{ needs.registry-and-allocator-proofs.result }}
+          LEDGER_RESULT: ${{ needs.ledger-constructor-proof.result }}
+          NEGATIVE_RESULT: ${{ needs.ledger-negative-control.result }}
+        run: |
+          set -euo pipefail
+          test "$REGISTRY_RESULT" = success
+          test "$LEDGER_RESULT" = success
+          test "$NEGATIVE_RESULT" = success
