@@ -100,8 +100,10 @@ workflows and its live BIOS/max census: two registered pages, eight
 unregistered temporary ledger pages, and 65,069 remaining numeric pages.
 The revised local serial self-test accepted two positive reports and
 rejected 20 altered reports, including missing, incorrect-owner,
-undersized and overlapping backing records. Python compilation and
-whitespace checks passed. The host tests preserve all 256 quarantine
+undersized and overlapping backing records. Following @crichalchemist's
+review, the current serial self-test rejects 32 altered reports and accepts two
+positive controls, including additional extent, marker and scalar checks.
+Python compilation and whitespace checks passed. The host tests preserve all 256 quarantine
 subsets and the independent overlapping-pool negative control, and add
 backing retention after drop, capacity/registry rejection atomicity and
 nonoverlapping backing for separate ledgers. Rust/QEMU are not installed
@@ -119,12 +121,15 @@ actual `FrameLedger::from_allocator`, the transactional allocator and the pool
 selector. It uses a single real boot permit per harness and synthetic aligned
 eligible map intervals at a low address and near the numeric `u64` limit.
 
-Five symbolic harnesses cover capacities 0, 1, 8 and 33, available pool pages
-0–33, and a full registry. The actual eight-frame smoke case uses 16 registry
-slots. The initial broad unwind bound of 40 caused substantial standard-library
-iterator expansion; the revised bounds are 5 or 10 and symbolic indices check
-all in-range slots. Unwinding assertions remain enabled. The 32-slot capacity
-is tested concretely rather than claimed as a symbolic proof.
+Eight symbolic harnesses cover capacities 0, 1, 8 and 33, available pool pages
+0–33, and a full registry. Four disjoint eight-frame harnesses (16 registry
+slots) partition the 68 input combinations by low/high address domain and
+admission/exhaustion outcome. The initial broad unwind bound of 40 caused
+substantial standard-library iterator expansion; the final harness-specific
+bounds are 5, 10 and 12. Symbolic indices check all in-range slots; unwinding
+assertions remain enabled. The 32-slot capacity is tested concretely rather than
+claimed as a symbolic proof. The registry traversal is an explicit bounded scan
+of the same prefix, preserving order and rejecting overlap before mutation.
 The contract checks exact success/failure classification, initial slot numbers,
 generations and states, retained backing after the ledger leaves scope, and
 subsequent reservation boundaries. The separate mutation maps every slot to
