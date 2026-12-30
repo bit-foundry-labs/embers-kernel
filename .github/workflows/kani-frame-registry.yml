@@ -73,7 +73,7 @@ jobs:
           - actual_eight_frame_smoke_constructor
           - eight_frame_high_admission
           - eight_frame_low_exhaustion
-          - eight_frame_high_overflow
+          - eight_frame_high_exhaustion
           - minimum_valid_capacity
           - zero_capacity_is_atomic
           - oversized_capacity_is_atomic

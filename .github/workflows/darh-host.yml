@@ -1,0 +1,199 @@
+name: DARH host reference cross-check
+
+on:
+  pull_request:
+    paths:
+      - "research/darh/**"
+      - ".github/workflows/darh-host.yml"
+      - "scripts/check_active_pte_qmp.py"
+      - "scripts/check_descriptor_qmp.py"
+      - "scripts/check_reserved_frame_hhdm_qmp.py"
+      - "scripts/check_paging_snapshot.py"
+      - "scripts/check_elf_loads.py"
+  push:
+    branches: [main]
+    paths:
+      - "research/darh/**"
+      - ".github/workflows/darh-host.yml"
+      - "scripts/check_active_pte_qmp.py"
+      - "scripts/check_descriptor_qmp.py"
+      - "scripts/check_reserved_frame_hhdm_qmp.py"
+      - "scripts/check_paging_snapshot.py"
+      - "scripts/check_elf_loads.py"
+  # Manual runs replay the durable host checks. The PR-150 acquisition jobs
+  # remain tied to the historical review experiment and are not release gates.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  darh-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Provision pinned host Rust toolchain
+        run: rustup toolchain install 1.90.0 --profile minimal --component rustfmt
+      - name: Replay exact Python and Rust decisions
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+        run: sh research/darh/run_crosscheck.sh
+      - name: Check standalone Rust formatting
+        env:
+          RUSTUP_TOOLCHAIN: "1.90.0"
+        run: rustfmt --edition=2021 --check research/darh/frame_reference.rs
+      - name: Check bounded publication protocol with pinned TLC
+        run: TLA_DOWNLOAD=1 bash research/darh/check_publication.sh
+      - name: Check bounded concurrent borrower protocol with pinned TLC
+        run: TLA_DOWNLOAD=1 bash research/darh/check_concurrent.sh
+      - name: Check integrated review protocol with pinned TLC
+        run: TLA_DOWNLOAD=1 bash research/darh/check_integrated.sh
+      - name: Check M06 synthetic inventory binding and overlap controls
+        run: python3 research/darh/m06_inventory_reference.py
+      - name: Check static RSP CFG walker self-tests
+        run: python3 research/darh/m06_rsp_cfg.py --self-test
+      - name: Check retained capture acquisition order and presence
+        run: python3 research/darh/m06_retained_bounds.py --self-test
+      - name: Check synthetic M06 ghost ownership oracle
+        run: python3 research/darh/m06_ghost_ownership.py
+      - name: Replay existing non-device M06 checker suites
+        run: |
+          python3 scripts/check_active_pte_qmp.py --self-test
+          python3 scripts/check_descriptor_qmp.py --self-test
+          python3 scripts/check_reserved_frame_hhdm_qmp.py --self-test
+          python3 scripts/check_paging_snapshot.py --self-test
+          python3 scripts/check_elf_loads.py --self-test
+
+  # Review-only evidence collection; not a capacity gate or boot test.
+  m06-release-evidence:
+    if: github.event.pull_request.number == 150
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [research-head, probe-149]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.source == 'probe-149' && '6a609415c47c6e62cf40ef5febd11963652b3328' || github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Provision exact kernel toolchain
+        run: rustup toolchain install 1.90.0 --profile minimal --component clippy --component rustfmt --target x86_64-unknown-none
+      - name: Preserve unmodified release ELFs and static evidence
+        shell: bash
+        env:
+          SOURCE_KIND: ${{ matrix.source }}
+          EXPECTED_HEAD: ${{ matrix.source == 'probe-149' && '6a609415c47c6e62cf40ef5febd11963652b3328' || github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          export LC_ALL=C
+          output="$PWD/build/m06-release-evidence"
+          mkdir -p "$output"
+          {
+            printf 'source=%s\ncommit=%s\n' "$SOURCE_KIND" "$EXPECTED_HEAD"
+            git rev-parse HEAD^{tree}
+            (cd rust-kernel && rustc -vV && cargo -V && rustc --print cfg --target x86_64-unknown-none)
+            objdump --version
+            sha256sum rust-kernel/Cargo.toml rust-kernel/.cargo/config.toml rust-kernel/rust-toolchain.toml linker.ld scripts/make_iso.sh
+          } | tee "$output/build-identity.txt"
+          profiles=(default transition-stack-smoke)
+          if [[ "$SOURCE_KIND" == research-head ]]; then
+            profiles+=(descriptor-evidence fault-ud fault-pf fault-df fault-ro-write fault-nx-exec)
+          fi
+          for profile in "${profiles[@]}"; do
+            dest="$output/$profile"
+            mkdir "$dest"
+            features=""
+            if [[ "$profile" != default ]]; then features="--features $profile"; fi
+            printf 'make rust-check RUST_FEATURES=%s\n' "$features" | tee "$dest/command.txt"
+            make rust-check RUST_FEATURES="$features"
+            cp rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel "$dest/kernel.elf"
+            (
+              cd "$dest"
+              sha256sum kernel.elf | tee ELF.SHA256
+              readelf -W -h -l -S -s kernel.elf > elf-layout.txt
+              nm -n -S -C kernel.elf > symbols.txt
+              objdump -d -C -M intel --no-show-raw-insn kernel.elf > disassembly.txt
+              grep -q '<kernel_entry>:' disassembly.txt
+              grep -q '<embers_report_exception>:' disassembly.txt
+              # Index for manual triage, not a stack-bound analyzer. Preserve
+              # the complete disassembly for jumps, spills, aliases and CFGs.
+              grep -E '^[[:xdigit:]]+ <.*>:|[[:space:]](call|push|pop|enter|leave|ret|retfq|sub[[:space:]]+rsp|add[[:space:]]+rsp|and[[:space:]]+rsp|lea[[:space:]]+rsp|mov[[:space:]]+rsp)([[:space:]]|$|,)' disassembly.txt > stack-review-index.txt
+              printf 'PROFILE %s: entry and fault-report excerpts (not a bound)\n' "$profile"
+              sed -n '/<kernel_entry>:/,+24p; /<embers_report_exception>:/,+24p' disassembly.txt
+            )
+          done
+          test -z "$(git status --porcelain --untracked-files=no)"
+          printf 'Collected %s release configurations; no ISO, QEMU or hardware run.\n' "${#profiles[@]}"
+      - name: Preserve exact ELF bytes and analysis inputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: m06-release-evidence-${{ matrix.source }}
+          path: build/m06-release-evidence/
+          if-no-files-found: error
+          retention-days: 14
+
+  # Review-only, independent acquisition. No changes to the required boot gate.
+  m06-inherited-capture:
+    if: github.event.pull_request.number == 150
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [max, qemu64]
+        firmware: [bios, ovmf]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Provision exact toolchain and emulator
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal --component clippy --component rustfmt --target x86_64-unknown-none
+          bash scripts/install_qemu_ci.sh
+      - name: Build default release ISO and collect read-only evidence
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+          CPU: ${{ matrix.cpu }}
+          FIRMWARE: ${{ matrix.firmware }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          python3 research/darh/m06_inherited_capture.py --self-test
+          make rust-iso RUST_FEATURES=
+          if [[ "$FIRMWARE" == ovmf ]]; then
+            firmware=/usr/share/ovmf/OVMF.fd
+          else
+            firmware=/usr/share/seabios/bios-256k.bin
+          fi
+          test -f "$firmware"
+          {
+            printf 'commit=%s\nprofile=default\nfirmware=%s\n' "$EXPECTED_HEAD" "$firmware"
+            (cd rust-kernel && rustc -vV && cargo -V)
+            sha256sum "$firmware" build/limine-binary-v12.9.6.tar.gz
+            qemu-system-x86_64 --version
+            dpkg-query -W qemu-system-x86 seabios ovmf
+          } | tee build/m06-capture-build.txt
+          python3 research/darh/m06_inherited_capture.py --cpu "$CPU" --firmware "$firmware" \
+            --iso build/embers-rust.iso \
+            --elf rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel \
+            --output build/m06-inherited-capture
+          python3 research/darh/m06_retained_bounds.py --acquisition-dir build/m06-inherited-capture
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Preserve per-launch evidence even on capture failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m06-inherited-${{ matrix.cpu }}-${{ matrix.firmware }}
+          path: |
+            build/m06-capture-build.txt
+            build/m06-inherited-capture/
+          if-no-files-found: warn
+          retention-days: 14
