@@ -213,10 +213,11 @@ def self_test():
         return SimpleNamespace(ins=ins, next=dict(zip(addresses, addresses[1:])),
                                indirect=indirect or {})
 
-    def reject(image, start=0x1000, depth=8):
+    def reject(image, start=0x1000, depth=8, reason=None):
         try:
             walk(image, start, depth)
-        except ValueError:
+        except ValueError as exc:
+            require(reason is None or str(exc) == reason, f"wrong rejection: {exc}")
             return
         raise ValueError("negative fixture accepted")
 
@@ -233,7 +234,12 @@ def self_test():
     reject(fixture([("jmp", "2000")]))
     reject(fixture([("call", "1000")]))  # entry RSP is not call-site aligned
     reject(fixture([("ret", "")]))       # no return context
-    reject(fixture([("mov", "rax,QWORD PTR [rsp-0x8]")]))
+    # The only difference from the admitted loop is the signed displacement.
+    require(walk(fixture([("mov", "rax,QWORD PTR [rsp+0x8]"),
+                          ("hlt", ""), ("jmp", "1001")]), 0x1000, 8)[0][0] == 8,
+            "nonnegative RSP operand")
+    reject(fixture([("mov", "rax,QWORD PTR [rsp-0x8]"),
+                    ("hlt", ""), ("jmp", "1001")]), reason="negative literal RSP operand")
     reject(fixture([("push", "rax"), ("jmp", "1000")]))  # growth cycle
     reject(fixture([("iretq", "")]))
     # Keep each control loop-closed so rejection comes from the targeted rule.
@@ -244,7 +250,7 @@ def self_test():
     reject(fixture([("call", "1003"), ("hlt", ""), ("jmp", "1001"), ("push", "rax"), ("ret", "")]), depth=16)
     reject(fixture([("add", "rsp,0x10"), ("hlt", ""), ("jmp", "1001")]))
     reject(fixture([("call", "1003"), ("hlt", ""), ("jmp", "1001"), ("ret", "")]))
-    print("RSP CFG controls: 3 positive, 14 rejected")
+    print("RSP CFG controls: 4 positive, 14 rejected")
 
 def main():
     if sys.argv[1:] == ["--self-test"]:

@@ -202,6 +202,111 @@ def observe_window(leaves, report, regs, text, symbols):
             "table_pool_overlap": sum(overlap(p, p+PAGE, pool["base"], pool["end"]) for p in table_frames)}
 
 
+def check_acquisition(timeline, report, regs, rawserial):
+    """Validate the recorded collector protocol, not authenticate the observer."""
+    demand([x["sequence"] for x in timeline] == list(range(1, len(timeline)+1)),
+           "QMP order")
+    commands = [x["execute"] for x in timeline]
+    # The collector drains serial until READY, stops, drains once more, then
+    # brackets all physical reads between matching paused register samples.
+    ring_end = 1
+    while ring_end < len(commands) and commands[ring_end] == "ringbuf-read":
+        ring_end += 1
+    prefix = ["query-uuid"] + ["ringbuf-read"] * (ring_end-1)
+    prefix += ["stop", "query-status", "ringbuf-read", "query-uuid",
+               "human-monitor-command"]
+    suffix = ["query-status", "query-uuid", "human-monitor-command"]
+    reads = len(commands) - len(prefix) - len(suffix)
+    demand(ring_end > 1 and reads > 0 and
+           commands == prefix + ["pmemsave"] * reads + suffix,
+           "QMP acquisition order/presence")
+    demand(timeline[ring_end]["result"] == {}, "QMP stop response")
+    demand(all(x["result"]["running"] is False for x in timeline
+               if x["execute"] == "query-status"), "pause mismatch")
+    demand(all(x["arguments"] == {"command-line": "info registers"} and
+               x["result"] == regs for x in timeline
+               if x["execute"] == "human-monitor-command"), "register mismatch")
+    uuids = [x["result"]["UUID"] for x in timeline if x["execute"] == "query-uuid"]
+    demand(uuid.UUID(report["launch"]).int and set(uuids) == {report["launch"]},
+           "QMP UUID")
+    demand(report["serial_sequence"] == ring_end+3 and
+           report["snapshot_sequence"] == len(timeline), "QMP envelope sequence")
+    demand(b"".join(base64.b64decode(x["result"], validate=True) for x in timeline
+                    if x["execute"] == "ringbuf-read") == rawserial
+           and sha(rawserial) == report["serial_sha256"], "serial mismatch")
+
+
+def acquisition_self_test():
+    from copy import deepcopy
+
+    launch = "b22b3117-04cd-41cf-bf05-a5d325488e0f"
+    regs, serial = "fixture registers", b"fixture serial"
+    records = [
+        ("query-uuid", None, {"UUID": launch}),
+        ("ringbuf-read", {}, base64.b64encode(serial).decode()),
+        ("stop", None, {}),
+        ("query-status", None, {"running": False}),
+        ("ringbuf-read", {}, ""),
+        ("query-uuid", None, {"UUID": launch}),
+        ("human-monitor-command", {"command-line": "info registers"}, regs),
+        ("pmemsave", {}, {}),
+        ("query-status", None, {"running": False}),
+        ("query-uuid", None, {"UUID": launch}),
+        ("human-monitor-command", {"command-line": "info registers"}, regs),
+    ]
+
+    def timeline(rows):
+        return [dict(sequence=i, execute=command, arguments=args, result=result)
+                for i, (command, args, result) in enumerate(rows, 1)]
+
+    def report(rows):
+        # Keep remaining identity/sequence fields coherent for structural
+        # mutations, so the correct rule must reject them.
+        return dict(launch=launch, serial_sha256=sha(serial),
+                    serial_sequence=max(i for i, row in enumerate(rows, 1)
+                                        if row[0] == "ringbuf-read"),
+                    snapshot_sequence=len(rows))
+
+    check_acquisition(timeline(records), report(records), regs, serial)
+    extra = records[:2] + [("ringbuf-read", {}, "")] + records[2:]
+    check_acquisition(timeline(extra), report(extra), regs, serial)
+    controls = [
+        (records[:i] + records[i+1:], "QMP acquisition order/presence")
+        for i in (2, 3, 6, 7, 8, 10)
+    ]
+    controls += [
+        (records[:3] + [records[3]] + records[3:], "QMP acquisition order/presence"),
+        (records[:6] + [records[7], records[6]] + records[8:], "QMP acquisition order/presence"),
+        (records[:8] + [("cont", None, {})] + records[8:], "QMP acquisition order/presence"),
+        (records[:2] + [("stop", None, None)] + records[3:], "QMP stop response"),
+        (records[:3] + [("query-status", None, {"running": True})] + records[4:], "pause mismatch"),
+        (records[:8] + [("query-status", None, {"running": 0})] + records[9:], "pause mismatch"),
+        (records[:6] + [("human-monitor-command", {"command-line": "info cpus"}, regs)]
+         + records[7:], "register mismatch"),
+        (records[:-1] + [("human-monitor-command", {"command-line": "info registers"}, "changed")],
+         "register mismatch"),
+        (records[:9] + [("query-uuid", None, {"UUID": "other"})] + records[10:], "QMP UUID"),
+    ]
+
+    def reject(rows, envelope, reason):
+        try:
+            check_acquisition(rows, envelope, regs, serial)
+        except ValueError as exc:
+            demand(str(exc) == reason, f"wrong rejection: {exc}")
+        else:
+            raise AssertionError(f"negative acquisition control accepted: {reason}")
+
+    for rows, reason in controls:
+        reject(timeline(deepcopy(rows)), report(rows), reason)
+    reject(timeline(records), dict(report(records), serial_sequence=4), "QMP envelope sequence")
+    reject(timeline(records), dict(report(records), snapshot_sequence=10), "QMP envelope sequence")
+    reject(timeline(records), dict(report(records), serial_sha256="wrong"), "serial mismatch")
+    bad_order = timeline(records)
+    bad_order[1]["sequence"] = 1
+    reject(bad_order, report(records), "QMP order")
+    print(f"QMP acquisition controls: 2 positive, {len(controls)+4} rejected")
+
+
 def check_launch(z, label, symbols):
     prefix = PREFIX + label + "/"
     r = json.loads(z.read(prefix+"inventory.json"))
@@ -209,15 +314,7 @@ def check_launch(z, label, symbols):
     rawserial = z.read(prefix+"serial.bin")
     text = rawserial.decode("ascii").replace("\r\n","\n")
     timeline = [json.loads(x) for x in z.read(prefix+"qmp.jsonl").splitlines()]
-    demand([x["sequence"] for x in timeline] == list(range(1,len(timeline)+1)), "QMP order")
-    uuids = [x["result"]["UUID"] for x in timeline if x["execute"] == "query-uuid"]
-    demand(len(uuids) >= 3 and uuid.UUID(r["launch"]).int and set(uuids) == {r["launch"]}, "QMP UUID")
-    demand(b"".join(base64.b64decode(x["result"], validate=True) for x in timeline
-                    if x["execute"] == "ringbuf-read") == rawserial
-           and sha(rawserial) == r["serial_sha256"], "serial mismatch")
-    demand(all(x["result"] == regs for x in timeline if x["execute"] == "human-monitor-command")
-           and all(not x["result"]["running"] for x in timeline if x["execute"] == "query-status"),
-           "pause/register mismatch")
+    check_acquisition(timeline, r, regs, rawserial)
     demand(int(single(r"\bCR3=([0-9a-fA-F]+)", regs),16) == r["cr3"] ==
            int(single(r"^PAGING: inherited CR3 raw = (0x[0-9a-f]+)$",text),16), "CR3 mismatch")
     table_prefix = prefix + "tables/"
@@ -287,8 +384,29 @@ def check_launch(z, label, symbols):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("archives", type=Path, help="directory of the four exact Actions artifact ZIPs")
+    p.add_argument("archives", nargs="?", type=Path, help="directory of the four exact Actions artifact ZIPs")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--self-test", action="store_true")
+    modes.add_argument("--acquisition-dir", type=Path,
+                       help="check only transcript acquisition for two fresh launches")
     args = p.parse_args()
+    if args.archives is not None and (args.self_test or args.acquisition_dir is not None):
+        p.error("archives cannot be combined with other modes")
+    if args.self_test:
+        acquisition_self_test()
+        return
+    if args.acquisition_dir is not None:
+        for label in ("launch-a", "launch-b"):
+            path = args.acquisition_dir / label
+            timeline = [json.loads(x) for x in (path / "qmp.jsonl").read_bytes().splitlines()]
+            report = json.loads((path / "inventory.json").read_bytes())
+            regs = (path / "registers.txt").read_bytes().decode("ascii")
+            serial = (path / "serial.bin").read_bytes()
+            check_acquisition(timeline, report, regs, serial)
+            print(f"{label}: acquisition transcript validated (not ownership or stack extent)")
+        return
+    if args.archives is None:
+        p.error("archives required unless --self-test or --acquisition-dir")
     for lane,digest in sorted(ARCHIVES.items()):
         archive = args.archives / ("m06-inherited-"+lane+".zip")
         demand(sha(archive.read_bytes()) == digest, "archive SHA256 mismatch")
