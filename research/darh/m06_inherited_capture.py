@@ -153,13 +153,82 @@ def fixtures():
         else:
             raise AssertionError("wrong identity accepted")
     zero = str(uuid.UUID(int=0))
+    for bad_seq in (dict(a, sequence=5),):
+        try:
+            identity(aid, bad_seq, state)
+        except ValueError:
+            failures += 1
+        else:
+            raise AssertionError("equal sequence accepted")
     try:
         identity(zero, dict(a, launch=zero), dict(state, launch=zero))
     except ValueError:
         failures += 1
     else:
         raise AssertionError("zero UUID accepted")
-    print(f"PASS: 5 positive tree/identity checks; {failures} negative controls (fixtures only)")
+    # Unaligned root, inherited upper-table NX/RW rights, and out-of-RAM extent.
+    try:
+        tree(4097, 36, read, True)
+    except ValueError:
+        failures += 1
+    else:
+        raise AssertionError("unaligned root accepted")
+    put(4096, 0, (8192 | 1) | (1 << 63))
+    _, perm_leaves = tree(4096, 36, read, True)
+    leaf0 = translate(perm_leaves, 0x0)[1]
+    require(leaf0["nx"] and not leaf0["rw"], "parent NX/RW inheritance")
+    put(4096, 0, 8192 | 3)
+    put(16384, 1, RAM | 3)
+    _, ram_leaves = tree(4096, 36, read, True)
+    try:
+        extent(ram_leaves, 0x1000, PAGE)
+    except ValueError:
+        failures += 1
+    else:
+        raise AssertionError("out-of-RAM leaf extent accepted")
+    # Boot-map selector controls matching rust-kernel memory::select_boot_pool.
+    low = dict(base=1 << 20, length=16 * PAGE, kind=0)
+    require(select_pool([low]) == dict(base=1 << 20, end=(1 << 20) + 16 * PAGE, pages=16),
+            "pool selection")
+    for bad_map in (
+        [low, dict(base=1 << 20, length=PAGE, kind=1)],
+        [low, dict(base=(1 << 64) - 4095, length=1, kind=0)],
+    ):
+        try:
+            select_pool(bad_map)
+        except ValueError:
+            failures += 1
+        else:
+            raise AssertionError("invalid boot map accepted")
+    print(f"PASS: 7 positive tree/identity/pool checks; {failures} negative controls (fixtures only)")
+
+
+def select_pool(regions):
+    """Validate boot map entries and return the lowest usable span >= 1 MiB."""
+    require(0 < len(regions) <= 128, "map count")
+    checked = []
+    for region in regions:
+        base, length, kind = region["base"], region["length"], region["kind"]
+        require(length > 0 and base + length < 1 << 64, "map region range")
+        for earlier in checked:
+            require(not (base < earlier["base"] + earlier["length"] and
+                         earlier["base"] < base + length and
+                         (kind in (0, 5) or earlier["kind"] in (0, 5))), "map overlap")
+        checked.append(dict(base=base, length=length, kind=kind))
+    spans = []
+    for region in checked:
+        if region["kind"] != 0:
+            continue
+        first = max(region["base"], 1 << 20)
+        # Match Rust page_align_up checked addition rather than wrapping/skipping.
+        require(first <= (1 << 64) - PAGE, "pool alignment overflow")
+        start = (first + PAGE - 1) & -PAGE
+        end = (region["base"] + region["length"]) & -PAGE
+        if end - start >= 16 * PAGE:
+            spans.append((start, end))
+    require(spans, "no initial numeric pool")
+    start, end = min(spans)
+    return dict(base=start, end=end, pages=(end - start) // PAGE)
 
 
 def role_inventory(elf, leaves, read):
@@ -201,9 +270,28 @@ def role_inventory(elf, leaves, read):
         roles[f"LOAD-{i}"] = rows
     for name, (v, n) in symbols.items():
         if name.endswith(("::GDT", "::IDT", "::TSS", "::DOUBLE_FAULT_STACK",
-                          "::IST1_STACK", "::HHDM_REQUEST", "::MEMORY_MAP_REQUEST",
+                          "::HHDM_REQUEST", "::MEMORY_MAP_REQUEST",
                           "::EXECUTABLE_ADDRESS_REQUEST")):
             roles[name] = extent(leaves, v, n)
+    for req in (
+        "embers_rust_kernel::arch::GDT",
+        "embers_rust_kernel::arch::IDT",
+        "embers_rust_kernel::arch::TSS",
+        "embers_rust_kernel::arch::DOUBLE_FAULT_STACK",
+        "embers_rust_kernel::boot_addresses::HHDM_REQUEST",
+    ):
+        require(req in roles, f"missing role symbol {req}")
+    hhdm_va, hhdm_size = symbols["embers_rust_kernel::boot_addresses::HHDM_REQUEST"]
+    require(hhdm_size == 48, "hhdm request ABI size")
+    hfields = words(hhdm_va, 6)
+    require(hfields[:5] == (0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+                            0x48dcf1cb8ad2b852, 0x63984e959a98244b, 0), "hhdm request ABI/ID")
+    hp = hfields[5]
+    require(hp and hp % 8 == 0, "hhdm response pointer")
+    hhdm_rev, hhdm_offset = words(hp, 2)
+    require(hhdm_rev == 0 and hhdm_offset >= 0xffff800000000000 and hhdm_offset % PAGE == 0,
+            "hhdm response fields")
+    roles["hhdm-response"] = extent(leaves, hp, 16)
     roles["executable-address-response"] = extent(leaves, pointer, 24)
     # The map response layout is fixed by boot_memory.rs. This identifies
     # bootloader metadata at the pause, not all owners or allocator lifetime.
@@ -222,23 +310,11 @@ def role_inventory(elf, leaves, read):
     for i, entry in enumerate(words(pointers, count)):
         require(entry and entry % 8 == 0, "map entry pointer")
         base, length, kind = words(entry, 3)
-        require(length > 0 and base + length < 1 << 64, "map region range")
-        for earlier in regions:
-            require(not (base < earlier["base"] + earlier["length"] and
-                         earlier["base"] < base + length and
-                         (kind in (0, 5) or earlier["kind"] in (0, 5))), "map overlap")
         regions.append(dict(base=base, length=length, kind=kind))
         roles[f"memory-map-entry-{i}"] = extent(leaves, entry, 24)
-    spans = []
-    for region in regions:
-        start = (max(region["base"], 1 << 20) + PAGE - 1) & -PAGE
-        end = (region["base"] + region["length"]) & -PAGE
-        if region["kind"] == 0 and end - start >= 16 * PAGE:
-            spans.append((start, end))
-    require(spans, "no initial numeric pool")
-    start, end = min(spans)
-    return dict(roles=roles, physical_base=physical, virtual_base=virtual,
-                boot_map=regions, initial_pool=dict(base=start, end=end, pages=(end-start)//PAGE))
+    pool = select_pool(regions)
+    return dict(roles=roles, hhdm_offset=hhdm_offset, physical_base=physical,
+                virtual_base=virtual, boot_map=regions, initial_pool=pool)
 
 
 def capture(args, disk, out):
@@ -333,6 +409,18 @@ def capture(args, disk, out):
                     hits = re.findall(r"^ADDRESS: executable " + kind + r" base = 0x([0-9a-f]{16})$", text, re.M)
                     require(len(hits) == 1 and int(hits[0], 16) == roles[kind + "_base"],
                             "live response/serial executable base mismatch")
+                hhdm_hits = re.findall(r"^ADDRESS: HHDM offset = 0x([0-9a-f]{16})$", text, re.M)
+                require(len(hhdm_hits) == 1 and int(hhdm_hits[0], 16) == roles["hhdm_offset"],
+                        "live HHDM response/serial offset mismatch")
+                c1_hits = re.findall(r"^MEMORY: frame claim 1 = 0x([0-9a-f]{16})$", text, re.M)
+                c2_hits = re.findall(r"^MEMORY: frame claim 2 = 0x([0-9a-f]{16})$", text, re.M)
+                rem_hits = re.findall(r"^MEMORY: remaining pages in selected span = 0x([0-9a-f]{16})$", text, re.M)
+                pool = roles["initial_pool"]
+                require(len(c1_hits) == len(c2_hits) == len(rem_hits) == 1
+                        and int(c1_hits[0], 16) == pool["base"]
+                        and int(c2_hits[0], 16) == pool["base"] + PAGE
+                        and int(rem_hits[0], 16) == pool["pages"] - 2,
+                        "serial boot pool claims disagree with raw memory map")
                 for label, rsp in (("early", serial_bsp_rsp(text)), ("paused", register_rsp(regs))):
                     roles["roles"][label + "-rsp-point"] = extent(leaves, rsp - 8, 8)
                 # Explicit overlapping physical leaf aliases for each role page;

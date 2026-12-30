@@ -51,6 +51,8 @@ jobs:
         run: TLA_DOWNLOAD=1 bash research/darh/check_integrated.sh
       - name: Check M06 synthetic inventory binding and overlap controls
         run: python3 research/darh/m06_inventory_reference.py
+      - name: Check static RSP CFG walker self-tests
+        run: python3 research/darh/m06_rsp_cfg.py --self-test
       - name: Check synthetic M06 ghost ownership oracle
         run: python3 research/darh/m06_ghost_ownership.py
       - name: Replay existing non-device M06 checker suites

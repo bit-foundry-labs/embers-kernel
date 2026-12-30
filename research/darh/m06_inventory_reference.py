@@ -140,9 +140,15 @@ def controls():
     bare = Capture(s.boot,s.digest,s.revision,s.root,obs.candidate,(),True,True)
     assert review(bare,bare), "v1 alone accepts an asserted empty inventory"
     assert not eligible(plan,replace(obs,rows=())), "manifest requires roles"
+    # Table frames must be page-aligned and within physical address limits.
+    bad_tables = (*plan.tables[:-1], plan.tables[-1] + 1)
+    assert not eligible(
+        replace(plan, tables=bad_tables),
+        replace(obs, tables=(*obs.tables[:-1], Table(s, bad_tables[-1]))),
+    ), "unaligned table"
     # Nonvacuity: order of independently identified rows/tables is immaterial.
     assert eligible(plan,replace(obs,rows=obs.rows[::-1],tables=obs.tables[::-1]))
-    return len(cases)+3, 2
+    return len(cases)+4, 2
 
 def sweep():
     plan, obs = fixture()

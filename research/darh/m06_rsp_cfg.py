@@ -236,7 +236,15 @@ def self_test():
     reject(fixture([("mov", "rax,QWORD PTR [rsp-0x8]")]))
     reject(fixture([("push", "rax"), ("jmp", "1000")]))  # growth cycle
     reject(fixture([("iretq", "")]))
-    print("RSP CFG controls: 2 positive, 8 rejected")
+    # Keep each control loop-closed so rejection comes from the targeted rule.
+    require(walk(fixture([("sub", "rsp,0x10"), ("add", "rsp,0x10"), ("hlt", ""), ("jmp", "1002")]), 0x1000, 8)[0][0] == 24, "add/sub depth")
+    reject(fixture([("pop", "rsp"), ("hlt", ""), ("jmp", "1001")]))
+    reject(fixture([("mov", "esp,eax"), ("hlt", ""), ("jmp", "1001")]))
+    reject(fixture([("xchg", "rax,rsp"), ("hlt", ""), ("jmp", "1001")]))
+    reject(fixture([("call", "1003"), ("hlt", ""), ("jmp", "1001"), ("push", "rax"), ("ret", "")]), depth=16)
+    reject(fixture([("add", "rsp,0x10"), ("hlt", ""), ("jmp", "1001")]))
+    reject(fixture([("call", "1003"), ("hlt", ""), ("jmp", "1001"), ("ret", "")]))
+    print("RSP CFG controls: 3 positive, 14 rejected")
 
 def main():
     if sys.argv[1:] == ["--self-test"]:
