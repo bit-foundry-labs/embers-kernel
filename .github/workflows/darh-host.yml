@@ -53,6 +53,8 @@ jobs:
         run: python3 research/darh/m06_inventory_reference.py
       - name: Check static RSP CFG walker self-tests
         run: python3 research/darh/m06_rsp_cfg.py --self-test
+      - name: Check retained capture acquisition order and presence
+        run: python3 research/darh/m06_retained_bounds.py --self-test
       - name: Check synthetic M06 ghost ownership oracle
         run: python3 research/darh/m06_ghost_ownership.py
       - name: Replay existing non-device M06 checker suites
@@ -183,6 +185,7 @@ jobs:
             --iso build/embers-rust.iso \
             --elf rust-kernel/target/x86_64-unknown-none/release/embers-rust-kernel \
             --output build/m06-inherited-capture
+          python3 research/darh/m06_retained_bounds.py --acquisition-dir build/m06-inherited-capture
           test -z "$(git status --porcelain --untracked-files=no)"
       - name: Preserve per-launch evidence even on capture failure
         if: always()

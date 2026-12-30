@@ -27,11 +27,15 @@ mod verification {
     // In this harness the region is *assumed* eligible and wholly available;
     // no actual Limine response, mapping, or physical access is verified.
     fn allocator<const N: usize>() -> TransactionalFrameAllocator<N> {
+        allocator_at(BASE)
+    }
+
+    fn allocator_at<const N: usize>(base: u64) -> TransactionalFrameAllocator<N> {
         let permit = claim_boot_pool_permit().unwrap();
         let pool = select_boot_pool(
             permit,
             &[Region {
-                base: BASE,
+                base,
                 length: POOL_PAGES * PAGE_BYTES,
                 kind: USABLE_KIND,
             }],
@@ -184,11 +188,22 @@ mod verification {
         assert_eq!(frames.reservation(1), None);
     }
 
+    // Each harness uses a separate one-shot permit and the same full-width
+    // contract, including classification and rollback at the high boundary.
     #[kani::proof]
     fn full_width_page_count_cannot_consume_frames_on_rejection() {
+        check_full_width(BASE);
+    }
+
+    #[kani::proof]
+    fn high_full_width_page_count_has_same_error_precedence() {
+        let high = (u64::MAX & !(PAGE_BYTES - 1)) - POOL_PAGES * PAGE_BYTES;
+        check_full_width(high);
+    }
+
+    fn check_full_width(base: u64) {
         // Symbolic 64-bit count includes multiplication-overflow cases.
-        // This isolates the arithmetic boundary without assuming a page limit.
-        let mut frames = allocator::<2>();
+        let mut frames = allocator_at::<2>(base);
         let before_pages = frames.remaining_pages();
         let before_first = frames.reservation(0);
         let before_second = frames.reservation(1);
@@ -198,7 +213,20 @@ mod verification {
         let available = POOL_PAGES - initial_reservation().pages;
         assert_eq!(before_pages, available);
         let result = frames.reserve(pages, 1);
-        assert_eq!(result.is_ok(), pages > 0 && pages <= available);
+        let expected = if pages == 0 {
+            Err(TransactionError::Pool(ReservationError::ZeroPages))
+        } else if pages > u64::MAX / PAGE_BYTES {
+            Err(TransactionError::Pool(ReservationError::AddressOverflow))
+        } else if pages > available {
+            Err(TransactionError::Pool(ReservationError::InsufficientFrames))
+        } else {
+            Ok(FrameReservation {
+                start: base + 2 * PAGE_BYTES,
+                pages,
+                owner: 1,
+            })
+        };
+        assert_eq!(result, expected);
         kani::cover!(pages == 0 && result.is_err());
         kani::cover!(pages == available && result.is_ok());
         kani::cover!(pages == available + 1 && result.is_err());
@@ -211,6 +239,10 @@ mod verification {
             assert_eq!(frames.remaining_pages(), before_pages);
             assert_eq!(frames.reservation(0), before_first);
             assert_eq!(frames.reservation(1), before_second);
+        } else {
+            assert_eq!(frames.remaining_pages(), available - pages);
+            assert_eq!(frames.reservation(0), before_first);
+            assert_eq!(frames.reservation(1), result.ok());
         }
     }
 }

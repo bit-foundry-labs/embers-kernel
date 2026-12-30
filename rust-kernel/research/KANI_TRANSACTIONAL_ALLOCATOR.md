@@ -21,6 +21,24 @@ The fifth harness, `conflicting_map_cannot_issue_a_pool_or_restore_the_permit`, 
 
 Four coverage goals exercise a coincident start, a reversed reclaimable last-page conflict, reversed usable adjacency and a reclaimable gap. The checks are sequential, with one fresh permit state per harness. They exclude concurrent schedules, unaligned spans, other region kinds and alternate issuers. The host-only duplicate-pool control in [shared_pool_host.rs](../tests/shared_pool_host.rs) deliberately bypasses this constructor to test detection after issuance. Neither experiment establishes global ownership.
 
+## Error precedence follow-up (#158)
+
+The kernel now checks the following reservation errors in order: zero pages,
+page-count multiplication overflow, invalid internal pool bounds, then
+insufficient capacity (before adding bytes to an address). A representable
+request that does not fit returns `InsufficientFrames` regardless of numeric
+address; a byte count that cannot be represented returns `AddressOverflow`.
+Ledger capacity validation still precedes pool validation, and pool validation
+still precedes registry validation. Neither a rejected preview nor a rejected
+transaction consumes frames.
+
+The full-width low-address harness now checks the exact outcome and a new
+`high_full_width_page_count_has_same_error_precedence` harness uses an aligned
+synthetic exclusive end near `u64::MAX`. Both check classification, successful
+record geometry and rollback. These extend the original five harnesses to six;
+fresh exact-head verification is required. The high fixture is numeric,
+not evidence of actual physical RAM at that address.
+
 ## Reservation observations
 
 The observed state is `remaining_pages()` and every `reservation(index)` slot in the registry. A snapshot of `remaining_pages()` is equivalent to the monotonic pool cursor **under the assumed fixed pool end**, but the harness does not inspect private byte-level representations or every possible allocator state.
@@ -70,9 +88,9 @@ This tests **sensitivity to one representative failure-atomicity bug**. It is no
 
 ## Research gates and follow-on decisions
 
-1. Only claim bounded allocator properties if all five exact-head harnesses pass with their intended coverage.
+1. Only claim bounded allocator properties if all six exact-head harnesses pass with their intended coverage.
 2. Check the source import paths and ensure any future `memory.rs` and `frame_registry.rs` updates trigger the Kani workflow. This is essential: a successful proof on stale code does not cover a later implementation.
-3. Review the four historical harnesses and the new selection harness separately. The original CI run predates the selection check.
+3. Review the four historical harnesses, selection harness and high-address harness separately. The original CI run predates both additions.
 4. Keep the hardware transition blocked under #110. No harness authenticates the boot map or establishes translation lifetime.
 
 Further sources: [official Kani documentation](https://model-checking.github.io/kani/), [Embers architecture-security draft #103](https://github.com/bit-foundry-labs/embers-kernel/pull/103), [M06 physical frame inventory](../../rust-kernel/M06E_TRANSACTIONAL_RESERVATIONS.md), [M06 paging prerequisites](../../docs/PAGING_TRANSITION_V1.md).
