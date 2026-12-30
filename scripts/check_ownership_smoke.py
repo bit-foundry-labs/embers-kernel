@@ -89,6 +89,19 @@ def check(serial):
     return 2, 8, before - 8
 
 
+def report(first, before):
+    return [
+        f"MEMORY: frame claim 1 = {hex64(first)}",
+        f"MEMORY: frame claim 2 = {hex64(first + PAGE)}",
+        f"MEMORY: remaining pages in selected span = {hex64(before)}",
+        f"OWNERSHIP: owner 2 frame = {hex64(first + 3 * PAGE)}",
+        *expected_rows(first, before)[:8],
+        "MEMORY: boot reservation retained after initialization",
+        *expected_rows(first, before)[8:],
+        "READY: Embers Rust no_std entry reached.",
+    ]
+
+
 def fixture():
     # A manually specified positive report, independent of expected_rows().
     return [
@@ -123,6 +136,7 @@ def self_test():
         require(old in lines[index], "mutation not applied")
         return lines[:index] + [lines[index].replace(old, new, 1)] + lines[index + 1:]
 
+    max_before = (U64_MAX - 0x100000) // PAGE - 2
     cases = [
         lines[:4] + lines[5:],  # missing first ledger slot
         lines[:5] + [lines[4]] + lines[5:],  # duplicate
@@ -149,6 +163,13 @@ def self_test():
         [lines[2]] + lines[:2] + lines[3:],  # remainder before claims
         lines[:3] + lines[4:5] + lines[3:4] + lines[5:],  # owner report inside census
         lines[:2] + lines[3:4] + lines[2:3] + lines[4:],  # owner before remaining count
+        lines[:-1] + ["ERROR: simulated boot allocation failure", lines[-1]],
+        report(0x000ff000, 0x1e),  # Consistent addresses below 1 MiB.
+        report(0x00100001, 0x1e),  # Consistent unaligned base frame.
+        report(0x00100000, max_before + 1),  # Extent exceeds the u64 limit.
+        lines[:13] + [lines[12]] + lines[13:],  # Duplicated retained marker.
+        lines + [lines[-1]],  # Duplicated ready marker.
+        [lines[0]] + lines,  # Duplicated scalar claim.
     ]
     for case in cases:
         try:
