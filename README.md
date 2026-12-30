@@ -14,20 +14,22 @@ We're investigating what the kernel should control when applications and AI agen
 
 **Our current priority is Milestone 06 (M06): taking ownership of paging without losing access to live kernel state.** M06 is Embers' own roadmap label, not a standard industry term. Embers still uses Limine's page tables. Before replacing them, we need evidence that page-table frames are accounted for, the old stack stays live through its last use, and every required mapping will survive the transition.
 
+**[Help wanted: independent specialist review (#164)](https://github.com/bit-foundry-labs/embers-kernel/issues/164).** Pick a bounded model, an ABI/stack assumption, or a capture/paging evidence check. Partial reviews with reproducible findings are welcome.
+
 [Review gate #110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) · [Run the kernel](#boot-embers-in-headless-qemu) · [Start with a host test](#try-a-test-without-booting-qemu) · [Open PRs](https://github.com/bit-foundry-labs/embers-kernel/pulls)
 
-### Pick a current review task (December 29, 2026)
+### Pick a current review task (December 30, 2026)
 
 | If you know… | Review target | What would help |
 | --- | --- | --- |
-| Rust ownership, allocators or formal verification | [#152](https://github.com/bit-foundry-labs/embers-kernel/pull/152), [constructor and census](https://github.com/bit-foundry-labs/embers-kernel/blob/6bcd5e5a1d87049d1de5dfdb622008301a7ee0b1/rust-kernel/M06_OWNER_CENSUS.md) | **Immediate:** reproduce the high-address failure (`AddressOverflow` vs `InsufficientFrames`), check the intended error precedence and atomicity, and help complete the bounded constructor proofs and duplicate-slot negative control. |
-| x86-64, Rust compiler output or exception handling | [Merged stack probe #149](https://github.com/bit-foundry-labs/embers-kernel/pull/149), [release stack analysis in #150](https://github.com/bit-foundry-labs/embers-kernel/blob/d7d2bc915a56524e4ac917cd97214205eb45514a/research/darh/M06_RELEASE_CFG.md) | Trace the final use of `KernelState` and audit the post-init stack path, including exception overhead. The bounded release analysis estimates 19,864 bytes of RSP descent for one instrumented from-entry build; this exceeds 16 KiB and is not a complete stack bound. |
-| QEMU, paging or adversarial test design | [#150](https://github.com/bit-foundry-labs/embers-kernel/pull/150), [#151](https://github.com/bit-foundry-labs/embers-kernel/pull/151) | Challenge the independent raw-map oracle, then design a same-launch comparison against #152's live registry census. Find missing owners, aliases, malformed maps or boot-identity mismatches. |
-| OS architecture and page-table semantics | [#110, Section D](https://github.com/bit-foundry-labs/embers-kernel/issues/110#d-hardware-writing-gate-blockers-remain-until-demonstrated-reviewed-and-approved), [paging contract](docs/PAGING_TRANSITION_V1.md) | Pick one live role (code, stack, allocator, IDT/GDT/TSS or fault handler). Specify translations and permissions needed under both roots; propose a read-only or host-only test that catches a mistake. |
+| Rust or x86-64 stack layout | [Merged #155](https://github.com/bit-foundry-labs/embers-kernel/pull/155), [#161](https://github.com/bit-foundry-labs/embers-kernel/pull/161) | Reproduce exact-binary stack use after static initialization, including UEFI and exception paths; establish backing and last use. |
+| Rust allocators or formal verification | [Merged #162](https://github.com/bit-foundry-labs/embers-kernel/pull/162), [#164](https://github.com/bit-foundry-labs/embers-kernel/issues/164) | Challenge error precedence, failure atomicity and bounded-model correspondence. #152/#162 constructor proofs and negative controls have passed at their PR heads. |
+| QEMU, paging or adversarial tests | [DARH research](research/darh/README.md), [#164](https://github.com/bit-foundry-labs/embers-kernel/issues/164), [contributor draft #163](https://github.com/bit-foundry-labs/embers-kernel/pull/163) | Audit evidence capture and bind the raw map, initial claims, temporary ledger, retained registry and protected-role inventory to one independently established launch identity. |
+| OS architecture | [#110, Section D](https://github.com/bit-foundry-labs/embers-kernel/issues/110#d-hardware-writing-gate-blockers-remain-until-demonstrated-reviewed-and-approved), [paging contract](docs/PAGING_TRANSITION_V1.md) | Pick one live object (code, stack, allocator or exception state) and identify what must remain mapped under both roots. |
 
-There are three open kernel research drafts at this checkpoint: #150, #151 (stacked on #150), and #152 (independent of that stack). #149 is already merged. Review the exact commits below; successful CI is not independent approval or hardware ownership proof.
+#149, #155, #161, #152 and #162 are merged; #160 was superseded with unique coverage preserved and #158 is closed. #150 and #151 are now integrated as host research, not privileged implementation. Contributor draft #163 extends the same-launch comparison with synthetic tests; CI integration and review remain pending. Independent specialist review is tracked in [#164](https://github.com/bit-foundry-labs/embers-kernel/issues/164), and [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) remains the open safety gate.
 
-A useful first review can be a source-linked finding, a reproducible test, a counterexample, or a correction to an assumption. Post the commit, expected result, actual result and remaining uncertainty on the relevant PR or [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110). **No privileged page-table writes, CR3 changes, stack switches or frame reclamation are authorized by these review tasks. Use QEMU, not physical hardware.**
+A useful first contribution can be a small source review, a reproducible test or a correction to an assumption. Share the result on the relevant PR or [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110). Use QEMU, not physical hardware. No privileged page-table writes, CR3 changes, stack switches or frame reclamation are authorized.
 
 ### Try a test without booting QEMU
 
@@ -78,7 +80,7 @@ The default branch **boots a freestanding Rust `no_std` kernel in headless QEMU*
 | M03: CPU exceptions | Kernel GDT/TSS/IDT; deliberate #UD, #PF and #DF QEMU tests | [#27](https://github.com/bit-foundry-labs/embers-kernel/pull/27) |
 | M04: memory map | Validate Limine descriptors; bounded, unique physical-frame accounting | [#28](https://github.com/bit-foundry-labs/embers-kernel/pull/28) |
 | M05: frame ledger | Fixed-capacity symbolic owners, cross-owner rejection and **permanent quarantine** | [#29](https://github.com/bit-foundry-labs/embers-kernel/pull/29) |
-| M06 in progress | Read-only checks of inherited mappings, stack backing, descriptor tables and feature-only stack placement | [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) tracks the conditions for replacing the page tables. |
+| M06 in progress | Read-only inherited mapping checks, static boot map and kernel state, transactional smoke backing, bounded host proofs | [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) tracks the conditions for replacing the page tables. |
 
 ### What changed in December 2026
 
@@ -95,34 +97,44 @@ These are emulator observations. The full exception suite under UEFI, Secure Boo
 
 | Area | Evidence on `main` | Open question |
 | --- | --- | --- |
-| Boot stack | [#133](https://github.com/bit-foundry-labs/embers-kernel/pull/133), [#134](https://github.com/bit-foundry-labs/embers-kernel/pull/134) and [#139](https://github.com/bit-foundry-labs/embers-kernel/pull/139) compare entry RSP with the CPU trace and check the minimum 64 KiB window against the boot memory map. [#149](https://github.com/bit-foundry-labs/embers-kernel/pull/149) adds a feature-only pre-move `KernelState` extent/RSP probe; [post-merge CI](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52564130052) passed on `83aa4be7`. | When does the last dependency on the old stack end? The probe can affect stack layout and does not bound peak use. |
+| Boot stack | [#139](https://github.com/bit-foundry-labs/embers-kernel/pull/139) compares entry RSP and the minimum 64 KiB inherited window; [#155](https://github.com/bit-foundry-labs/embers-kernel/pull/155) installs the copied map and kernel state in static storage, with [#161](https://github.com/bit-foundry-labs/embers-kernel/pull/161) adding boundary fixtures. | Establish exact object backing, peak stack footprint, and last use of the inherited stack. |
 | Exception handling | [#138](https://github.com/bit-foundry-labs/embers-kernel/pull/138) checks the double-fault route to IST1. [#140](https://github.com/bit-foundry-labs/embers-kernel/pull/140) tests the descriptor guard. [#141](https://github.com/bit-foundry-labs/embers-kernel/pull/141) clears inherited FS and GS selectors when installing the GDT. | Would every required descriptor, handler and stack survive a page-table switch? |
 | Capture integrity | [#147](https://github.com/bit-foundry-labs/embers-kernel/pull/147) tests all 512 identity bits on the host. Each live boot rejected 24 identity changes and three incorrect final frames. | How can the serial log be tied to the same boot as the CPU snapshot? |
 
-### Latest M06 draft evidence (December 29)
+### Latest M06 review evidence (December 30)
 
-These changes are review candidates, not part of `main`. The kernel still uses inherited page tables. Counts refer to the specified revision, not all historical runs.
+The kernel still uses Limine's page tables. These merged changes and the contributor draft are distinct evidence layers. Copilot's reviews of #150/#151 supported research-only integration; independent human review remains outstanding. Crichalchemist's independent reviews added targeted validation and reproduction evidence; CI success is not formal approval or a hardware proof.
 
-| Draft and current head | Evidence | Remaining limitation |
+| Review candidate and exact revision | Evidence | Remaining question |
 | --- | --- | --- |
-| [#150](https://github.com/bit-foundry-labs/embers-kernel/pull/150) ([`d7d2bc91`](https://github.com/bit-foundry-labs/embers-kernel/commit/d7d2bc915a56524e4ac917cd97214205eb45514a)) | 5/5 current workflows passed ([DARH](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52562162963)); sixteen earlier default QEMU captures across BIOS/OVMF and two CPU profiles, bounded host models and release-binary analysis. | Conditional stack and mapping evidence; no candidate-root survival or complete owner inventory. |
-| [#151](https://github.com/bit-foundry-labs/embers-kernel/pull/151) ([`c488b96a`](https://github.com/bit-foundry-labs/embers-kernel/commit/c488b96ae658963f9caeb4fba7009025d131b58f)) | 5/5 current workflows passed ([DARH](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52562261938)); independent numeric accounting oracle, eight retained capture replays and checked-alignment/negative controls. | Historical replay is not a new live boot; numerical consistency is not physical authority. |
-| [#152](https://github.com/bit-foundry-labs/embers-kernel/pull/152) ([`6bcd5e5a`](https://github.com/bit-foundry-labs/embers-kernel/commit/6bcd5e5a1d87049d1de5dfdb622008301a7ee0b1)) | 3/5 current workflows passed (boot, exception and source hygiene). [Memory failed](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52568112913) in the new constructor fixture; [Kani did not complete](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52568112921) after a runner shutdown. At prior head `40ea6d1c`, [M04 passed](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52565069849). | Guest accounting is not independent physical ownership. Constructor boundary and symbolic checks remain open. |
+| [#155](https://github.com/bit-foundry-labs/embers-kernel/pull/155), [#161](https://github.com/bit-foundry-labs/embers-kernel/pull/161) (merged) | Static map/state placement, safety comments, compiler-enforced `Send` bound and one-shot installation; [final #155 boot CI](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52708520472) and [#161](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52778996885) passed on both CPU profiles. | Independent exact-binary measurement of the merged head across firmware and exception paths; segment containment does not prove object identity or lifetime. |
+| [#152](https://github.com/bit-foundry-labs/embers-kernel/pull/152) (merged at [`b7c65b8c`](https://github.com/bit-foundry-labs/embers-kernel/commit/b7c65b8c659604c442260c76fb48a904a930dbf6)) | All five exact-head workflows passed: [memory](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52783299192) includes 408 concrete cases, 32 rejected reports and two positive controls; [Kani](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52783298922) passed all eight constructor harnesses, the registry/allocator proofs and mutation controls. | The live guest census establishes numeric backing, not complete physical ownership or per-slot state after drop. |
+| [#150](https://github.com/bit-foundry-labs/embers-kernel/pull/150) (merged at [`99d0883d`](https://github.com/bit-foundry-labs/embers-kernel/commit/99d0883d5ad9873817b95b3f24f6f8fda7f155af)) | [DARH exact-head CI](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52793490715) passed all seven jobs, including two release-evidence builds and four capture lanes; all five PR workflows passed. Copilot's two code findings were addressed with regression controls. | Independent review of bounded-model correspondence and ABI/stack assumptions against retained evidence ([#164](https://github.com/bit-foundry-labs/embers-kernel/issues/164)); no ownership or candidate-root proof. |
+| [#151](https://github.com/bit-foundry-labs/embers-kernel/pull/151) (merged at [`7cc77a36`](https://github.com/bit-foundry-labs/embers-kernel/commit/7cc77a36cf3ed1b9f17902c6cb3a69b8590f1f88)) | Both sets of five exact-head workflows passed, including [synthetic raw-map oracle CI](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52811503021); Copilot recommended approval. | Independent review and historical archive replay of the revised tool remain outstanding; numeric consistency is not physical ownership. |
+| [#162](https://github.com/bit-foundry-labs/embers-kernel/pull/162) (merged at [`798ba410`](https://github.com/bit-foundry-labs/embers-kernel/commit/798ba41091e719ce37083baf169d9b286b43538d)) | All five exact-head workflows passed, including [memory](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52785083235) and [Kani](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52785083193) low/high classification and rollback proofs. | Independent review of error precedence remains welcome; no change in allocation admission or authority. |
+| [#163](https://github.com/bit-foundry-labs/embers-kernel/pull/163) (open contributor draft) | Retirednewbie's same-launch synthetic model reproduced locally against reconciled #151: 31 foreign-VM and 31 later-boot substitutions rejected; two matched fixtures account for 2 + 8 + 22 = 32 pages. | Integrate tests into CI, reconcile the branch and review. Synthetic identities are not authenticated live capture or an owner ledger. |
 
-#### What the ownership tests established, and what they did not
+#### A promising reduction in boot stack usage
 
-Earlier #152 live BIOS/max evidence at [`5f8d0841`](https://github.com/bit-foundry-labs/embers-kernel/actions/runs/52386278149/job/162039188733) reported ten retained registered pages (two boot + eight smoke backing), with 65,069 numeric pages remaining. The temporary ledger's per-slot owner/generation state is not retained after drop. Host tests covered 256 quarantine subsets; the later integrated revision expanded the census-report controls to 25 mutations.
+In #155, Casals identified by-value copies of a 3 KiB memory-map array as a likely contributor to the oversized inherited-stack path. His GDB/QEMU BIOS/max measurements report:
 
-The latest constructor harness adds five bounded Kani proofs and a finite 408-case concrete matrix (six configurations × 34 available-page counts × two address domains). The 32-slot maximum is concrete-only. The matrix **has not passed**: the current high-address fixture expects insufficient frames, while the allocator checks address addition for overflow before exhaustion. Review that error contract and confirm rejected transactions leave the registry and pool unchanged. The duplicate-slot Kani mutation has not been confirmed for the new harness. No allocator change is justified solely by that fixture mismatch.
+| Build | Before | After |
+| --- | ---: | ---: |
+| Default | 13,088 bytes | 1,336 bytes |
+| Transition stack smoke | 19,824 bytes | 1,352 bytes |
 
-**The critical path is still open:**
+[Independent review by crichalchemist](https://github.com/bit-foundry-labs/embers-kernel/pull/155#issuecomment-8205457438) reproduced these BIOS QEMU TCG high-water observations below entry RSP on the earlier `8a8dfbff` revision; independent reproduction on the merged revision remains outstanding. The 1,152-byte CI observation is a separate post-init point sample, not peak usage. Neither establishes a complete stack bound or authorizes a transition.
 
-1. Complete constructor boundary checks and bounded proofs; independently cross-check numeric registry backing against same-launch raw memory-map and mapping evidence.
-2. Resolve inherited stack lifetime, peak capacity and the complete live-object/descriptor/exception inventory.
-3. Design and compare a candidate root without activating it, including fail-closed negative controls.
-4. Obtain separate approval for any privileged transition and validate it before considering retirement or reclamation.
+In #152, the indexed registry scan preserved intended validation order and enabled the bounded constructor proofs to finish. The live BIOS/max guest census records ten persistent numeric pages (two boot and eight smoke backing); it does not retain temporary per-slot ownership after ledger drop. [#158](https://github.com/bit-foundry-labs/embers-kernel/issues/158) is closed by merged #162: representable over-capacity requests report exhaustion before address addition; unrepresentable byte counts still report arithmetic overflow.
 
-Section D of [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) remains blocked. No physical hardware testing, live page-table writes, CR3 changes, stack switch or reclamation are authorized by the review queue.
+**Next on the critical path:**
+
+1. Independently review the merged DARH models, ABI/stack assumptions and evidence ([#164](https://github.com/bit-foundry-labs/embers-kernel/issues/164)); reproduce static placement and stack high-water at the merged revision.
+2. Review and integrate #163's synthetic same-launch tests, then reconcile live registry backing with the same boot's raw map and protected inventory. Reject mixed, wrong-launch and missing reports; count the eight temporary slots only inside their backing.
+3. Establish live-object and exception-state survival under a candidate page-table root, without activating it.
+4. Obtain separate approval before any privileged transition or reclamation.
+
+Section D of [#110](https://github.com/bit-foundry-labs/embers-kernel/issues/110) remains blocked. No live page-table writes, CR3 changes, stack switches, reclamation or physical hardware tests are authorized.
 
 ### Research you can run on a host
 
@@ -163,6 +175,8 @@ make rust-ledger-test
 ```
 
 For the exception smoke tests, see [M03 exception instructions](rust-kernel/M03_EXCEPTIONS.md); for allocation and ownership semantics see [M04](rust-kernel/M04_PHYSICAL_MEMORY.md) and [M05](rust-kernel/M05_FRAME_LEDGER.md). The [CI workflows](.github/workflows/) run these against supported development-emulator configurations.
+
+A contributor-provided Ubuntu 24.04 Dockerfile was merged in [#156](https://github.com/bit-foundry-labs/embers-kernel/pull/156) as an alternative development setup. The contributor tested the image; an independent image build has not yet been verified.
 
 The earlier C prototype remains accessible as [historical PR #2](https://github.com/bit-foundry-labs/embers-kernel/pull/2). It is **not** required to build or execute the Rust kernel.
 
