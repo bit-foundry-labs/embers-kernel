@@ -5,6 +5,7 @@ Only archived observations and synthetic descriptor words; no guest access.
 The minimum stack window is conditional, not peak usage or a lifetime proof.
 """
 import argparse
+from copy import copy
 import io
 import json
 from pathlib import Path
@@ -79,19 +80,135 @@ def modeled_fault_depth(normal_depth, software_extra, error_code, alignment_slac
     return normal_depth + alignment_slack + 5 * 8 + 8 * error_code + software_extra
 
 
+def direct_stack_operands(depth, op, args, capacity=MINIMUM):
+    """Literal RSP-based bytes only; LEA forms an address, not a read."""
+    widths = {"BYTE": 1, "WORD": 2, "DWORD": 4, "QWORD": 8,
+              "TBYTE": 10, "XMMWORD": 16, "YMMWORD": 32, "ZMMWORD": 64}
+    intervals, formed = [], False
+    for operand in args.split(","):
+        if not re.search(r"\[[^\]]*\b(?:rsp|esp|sp|spl)\b", operand):
+            continue
+        match = re.fullmatch(
+            r"\s*(?:(BYTE|WORD|DWORD|QWORD|TBYTE|XMMWORD|YMMWORD|ZMMWORD) PTR )?"
+            r"\[rsp(?:([+-])(0x[0-9a-f]+))?\]\s*", operand)
+        demand(match is not None, "unsupported stack addressing")
+        width, sign, number = match.groups()
+        offset = int(number, 16) if number else 0
+        if sign == "-":
+            offset = -offset
+        start = offset - depth
+        if op == "lea":
+            demand(width is None, "unexpected LEA memory width")
+            formed = True
+            continue
+        demand(width in widths, "unknown stack operand width")
+        end = start + widths[width]
+        demand(-capacity <= start < end <= 0, "stack operand outside window")
+        intervals.append((start, end))
+    # Register copies (including a partial stack-pointer value) and LEA
+    # can seed alias chains. Report the sites without claiming dataflow.
+    copied = bool(re.search(r",\s*(?:rsp|esp|sp|spl)\s*$", args))
+    return intervals, formed or copied
+
+
+class StackOperandSurvey:
+    def __init__(self, capacity=MINIMUM):
+        self.capacity = capacity
+        self.depths = {}
+        self.accesses = set()
+        self.alias_sites = set()
+
+    def observe(self, pc, depth, op, args):
+        self.depths.setdefault(pc, set()).add(depth)
+        intervals, formed = direct_stack_operands(depth, op, args, self.capacity)
+        self.accesses.update((pc, start, end) for start, end in intervals)
+        if formed:
+            self.alias_sites.add(pc)
+
+    def summary(self):
+        demand(self.accesses, "no literal stack accesses observed in model")
+        return (len({pc for pc, _, _ in self.accesses}), len(self.accesses),
+                min(start for _, start, _ in self.accesses),
+                max(end for _, _, end in self.accesses), len(self.alias_sites))
+
+
+def copy_interval(depth, offset, size):
+    start = offset - depth
+    end = start + size
+    demand(size > 0 and -MINIMUM <= start < end <= 0,
+           "stack copy outside window")
+    return start, end
+
+
+def reviewed_copy_ranges(image, survey):
+    """Exact-image call-site arithmetic; not general pointer dataflow."""
+    anchors = {
+        0xffffffff80000c65: ("lea", "rbx,[rsp+0x18]"),
+        0xffffffff80000c6a: ("mov", "rdi,rbx"),
+        0xffffffff80000c6d: ("call", "ffffffff80000ea0 <embers_rust_kernel::check_boot_memory>"),
+        0xffffffff80000c72: ("lea", "rdi,[rsp+0x240]"),
+        0xffffffff80000c7a: ("mov", "edx,0x218"),
+        0xffffffff80000c7f: ("mov", "rsi,rbx"),
+        0xffffffff80000d0a: ("lea", "rsi,[rsp+0x240]"),
+        0xffffffff80000d12: ("mov", "edx,0x218"),
+        0xffffffff80000d17: ("mov", "rdi,0xffffffff80009ca0"),
+    }
+    demand(all(pc in image.ins and
+               (image.ins[pc][0], image.ins[pc][1].split("#", 1)[0].strip()) == ins
+               for pc, ins in anchors.items()), "reviewed copy anchor mismatch")
+    for pc in (0xffffffff80000c82, 0xffffffff80000d1e):
+        demand(image.indirect.get(pc) == (image.sym["memcpy"],) and
+               survey.depths.get(pc) == {1152}, "reviewed copy call mismatch")
+    source = copy_interval(1152, 0x18, 0x218)
+    temporary = copy_interval(1152, 0x240, 0x218)
+    demand(source[1] <= temporary[0], "overlapping stack copies")
+    # Assumes the preceding callee preserves RBX and direction flag is clear.
+    # The second copy targets static storage, not another stack allocation.
+    return source, temporary
+
+
 def modeled_paths(path):
     """Reuse the bounded CFG walk, not a proof of all stack memory accesses."""
     image = Image("post-155-default", path)
-    whole = walk(image, image.entry, 8)
+    survey = StackOperandSurvey()
+    whole = walk(image, image.entry, 8, observe=survey.observe)
     # Initial eight bytes are the assumed dummy return slot; this is depth
     # from conditional top, not entry RSP. The walker tracks RSP transitions.
     peak = whole[0][0]
     demand(peak == 1368 and whole[0][1] == 0xffffffff80002090,
            "reviewed CFG peak mismatch")
+    print("Entry literal RSP operand survey: sites=%d intervals=%d "
+          "offsets=[%d,%d) pointer sites=%d" % survey.summary())
+    print("Stack pointer formation sites:", ", ".join(hex(pc) for pc in sorted(survey.alias_sites)))
+    source, temporary = reviewed_copy_ranges(image, survey)
+    changed_length = copy(image)
+    changed_length.ins = dict(image.ins)
+    changed_length.ins[0xffffffff80000c7a] = ("mov", "edx,0x219")
+    changed_target = copy(image)
+    changed_target.indirect = dict(image.indirect)
+    changed_target.indirect[0xffffffff80000d1e] = (image.sym["memcpy"] + 1,)
+    for altered, reason in ((changed_length, "reviewed copy anchor mismatch"),
+                            (changed_target, "reviewed copy call mismatch")):
+        try:
+            reviewed_copy_ranges(altered, survey)
+        except ValueError as error:
+            demand(str(error) == reason, f"unexpected copy rejection: {error}")
+        else:
+            raise AssertionError(f"accepted copy mutation: {reason}")
+    print("Reviewed copy controls: 2 rejected (in-memory instruction mutations)")
+    print(f"Reviewed 536-byte memcpy ranges from conditional top: "
+          f"source={source}, temporary={temporary}; second source=temporary, "
+          "destination=static KERNEL_STATE (RBX preserved, direction flag clear assumed)")
     extras = {}
     for name in ("ud", "gp", "pf", "df"):
         start = image.sym[f"embers_{name}_stub"]
         extras[name] = max(walk(image, start, r)[0][0] - r for r in range(16))
+        # Model only an aligned hypothetical hardware frame top, not an
+        # observed fault or the descriptor route that selected the stack.
+        fault_survey = StackOperandSurvey(4 * PAGE if name == "df" else MINIMUM)
+        walk(image, start, 40 if name == "ud" else 48, observe=fault_survey.observe)
+        print(f"{name.upper()} modeled frame: literal RSP sites=%d intervals=%d "
+              "offsets=[%d,%d) pointer sites=%d" % fault_survey.summary())
     demand(extras == dict.fromkeys(("ud", "gp", "pf", "df"), 23),
            "reviewed stub depth mismatch")
     # Use independent worst alignment overhead and stub residue, intentionally
@@ -183,7 +300,7 @@ def audit(path):
         print(f"Conditional CFG peak from stack top={peak} bytes "
               f"({states} states, {pcs} instruction addresses); "
               f"single-fault arithmetic: ordinary={ordinary}, DF IST={df_depth} bytes")
-        print("Model excludes arbitrary stack memory operands/aliases, nesting, "
+        print("Model excludes unresolved stack-derived aliases, nesting, "
               "pre-IDT faults and unsupported events; not a stack capacity proof.")
         print(f"Exact ELF DF entry={df:#x}; IST storage=[{ist:#x},{ist+size:#x})")
         for launch in ("launch-a", "launch-b"):
@@ -252,7 +369,27 @@ def self_test():
            modeled_fault_depth(0, 23, True, 15) == 86 and
            modeled_fault_depth(1368, 23, False, 15) == 1446,
            "single-fault arithmetic mismatch")
+    demand(direct_stack_operands(32, "mov", "QWORD PTR [rsp+0x18],rax")
+           == ([(-8, 0)], False), "literal width/offset mismatch")
+    demand(direct_stack_operands(32, "lea", "rax,[rsp+0x8]") == ([], True)
+           and direct_stack_operands(32, "mov", "r15,rsp") == ([], True),
+           "address formation confused with dereference")
+    demand(copy_interval(1152, 0x18, 0x218) == (-1128, -592)
+           and copy_interval(1152, 0x240, 0x218) == (-576, -40),
+           "copy interval arithmetic mismatch")
     cases = [
+        (lambda: copy_interval(32, 24, 16), "stack copy outside window"),
+        (lambda: copy_interval(32, 0, 0), "stack copy outside window"),
+        (lambda: direct_stack_operands(4 * PAGE, "mov", "rax,QWORD PTR [rsp-0x8]", 4 * PAGE),
+         "stack operand outside window"),
+        (lambda: direct_stack_operands(32, "mov", "QWORD PTR [rsp+0x1c],rax"),
+         "stack operand outside window"),
+        (lambda: direct_stack_operands(32, "mov", "QWORD PTR [rsp+rax*8],rax"),
+         "unsupported stack addressing"),
+        (lambda: direct_stack_operands(32, "mov", "rax,[rsp]"),
+         "unknown stack operand width"),
+        (lambda: direct_stack_operands(MINIMUM, "mov", "rax,QWORD PTR [rsp-0x8]"),
+         "stack operand outside window"),
         (lambda: modeled_fault_depth(0, 23, True, 16), "invalid fault model input"),
         (lambda: modeled_fault_depth(0, 23, 1, 0), "invalid fault model input"),
         (lambda: exact_binary(b"not the ELF"), "ELF digest mismatch"),
@@ -278,7 +415,7 @@ def self_test():
             demand(str(error) == reason, f"unexpected rejection: {error}")
         else:
             raise AssertionError(f"accepted control: {reason}")
-    print(f"Exact stack reference: 5 positive, {len(cases)} rejected (host fixtures)")
+    print(f"Exact stack reference: 8 positive, {len(cases)} rejected (host fixtures)")
 
 
 if __name__ == "__main__":

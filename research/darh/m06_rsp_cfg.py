@@ -132,7 +132,7 @@ class Image:
         return out
 
 
-def walk(image, start, initial):
+def walk(image, start, initial, observe=None):
     queue = [(start, initial, ())]
     seen = set()
     reachable = set()
@@ -151,6 +151,8 @@ def walk(image, start, initial):
         op, operands = image.ins[pc]
         args = operands.split("#", 1)[0].strip()
         nxt = image.next.get(pc)
+        if observe is not None:
+            observe(pc, depth, op, args)
 
         def edge(t, d=depth, s=stack):
             require(t in image.ins, f"unknown edge {pc:x} -> {t}")
