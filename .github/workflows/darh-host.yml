@@ -64,6 +64,8 @@ jobs:
       - name: Replay existing non-device M06 checker suites
         run: |
           python3 scripts/check_active_pte_qmp.py --self-test
+          python3 -B -S -E research/darh/m06_physical_aliases.py --self-test
+          python3 -B -S -E -O research/darh/m06_physical_aliases.py --self-test
           python3 scripts/check_descriptor_qmp.py --self-test
           python3 scripts/check_reserved_frame_hhdm_qmp.py --self-test
           python3 scripts/check_paging_snapshot.py --self-test
