@@ -202,7 +202,127 @@ def observe_window(leaves, report, regs, text, symbols):
             "table_pool_overlap": sum(overlap(p, p+PAGE, pool["base"], pool["end"]) for p in table_frames)}
 
 
-def check_acquisition(timeline, report, regs, rawserial):
+def check_physical_reads(timeline, tables, metadata):
+    """Match one recorded save to each retained byte record.
+
+    The collector caches table pages, then records each metadata read in order.
+    Repeated metadata intervals are allowed only with a matching saved record
+    for every occurrence and identical overlapping bytes. A legacy pmemsave
+    response contains no byte digest: this is consistency, not authentication.
+    """
+    def interval(pa, size):
+        demand(type(pa) is int and type(size) is int and
+               0 <= pa < RAM and 0 < size <= PAGE and pa + size <= RAM,
+               "physical read interval")
+        return pa, size
+
+    expected_tables = set()
+    observed_bytes = {}
+    for pa, data in tables.items():
+        interval(pa, PAGE)
+        demand(pa % PAGE == 0 and isinstance(data, bytes) and len(data) == PAGE,
+               "invalid saved table bytes")
+        expected_tables.add((pa, PAGE))
+
+    expected_metadata = []
+    for row in metadata:
+        demand(isinstance(row, dict) and set(row) == {"pa", "size", "hex"},
+               "invalid saved metadata record")
+        pa, size = interval(row["pa"], row["size"])
+        demand(size < PAGE and isinstance(row["hex"], str) and
+               re.fullmatch(r"[0-9a-fA-F]+", row["hex"]) is not None and
+               len(row["hex"]) == 2 * size, "invalid saved metadata bytes")
+        data = bytes.fromhex(row["hex"])
+        for offset, value in enumerate(data):
+            address = pa + offset
+            page = address & -PAGE
+            demand(page not in tables or tables[page][address-page] == value,
+                   "contradictory saved bytes")
+            demand(observed_bytes.setdefault(address, value) == value,
+                   "contradictory saved bytes")
+        expected_metadata.append((pa, size))
+
+    demand(expected_tables, "missing saved table evidence")
+    seen = set()
+    metadata_index = 0
+    for record in timeline:
+        if record["execute"] != "pmemsave":
+            continue
+        demand(record.get("result") == {} and "error" not in record,
+               "physical read unsuccessful")
+        args = record.get("arguments")
+        demand(isinstance(args, dict) and set(args) == {"val", "size", "filename"} and
+               isinstance(args["filename"], str) and bool(args["filename"]),
+               "physical read arguments")
+        key = interval(args["val"], args["size"])
+        if key[1] == PAGE:
+            demand(metadata_index == 0, "physical read table order")
+            demand(key not in seen, "duplicate table read")
+            demand(key in expected_tables, "physical read address/size mismatch")
+            seen.add(key)
+        else:
+            demand(seen == expected_tables, "missing table read evidence")
+            demand(metadata_index < len(expected_metadata), "extra metadata read")
+            demand(key == expected_metadata[metadata_index], "physical read address/size mismatch")
+            metadata_index += 1
+    demand(seen == expected_tables, "missing table read evidence")
+    demand(metadata_index == len(expected_metadata), "missing metadata read evidence")
+
+
+def check_metadata_inventory(report, metadata):
+    """Cross-check saved bytes against the declared metadata role order.
+
+    This is not a proof that the declared inventory is exhaustive (#171).
+    """
+    roles = report["roles"]
+    names = [
+        "embers_rust_kernel::boot_addresses::EXECUTABLE_ADDRESS_REQUEST",
+        "executable-address-response",
+        "embers_rust_kernel::boot_addresses::HHDM_REQUEST",
+        "hhdm-response",
+        "embers_rust_kernel::boot_memory::MEMORY_MAP_REQUEST",
+        "memory-map-response", "memory-map-pointer-array",
+    ]
+    regions = report["boot_map"]
+    demand(0 < len(regions) <= 128, "invalid metadata map count")
+    names.extend(f"memory-map-entry-{i}" for i in range(len(regions)))
+    expected = []
+    for name in names:
+        demand(name in roles and roles[name], "missing metadata role evidence")
+        expected.extend((row["pa"], row["size"]) for row in roles[name])
+    demand([(row["pa"], row["size"]) for row in metadata] == expected,
+           "metadata role/read mismatch")
+    # Each map entry's retained bytes must agree with the decoded boot map.
+    index = sum(len(roles[name]) for name in names[:7])
+    for i, region in enumerate(regions):
+        count = len(roles[f"memory-map-entry-{i}"])
+        data = b"".join(bytes.fromhex(row["hex"]) for row in metadata[index:index+count])
+        demand(data == struct.pack("<QQQ", region["base"], region["length"], region["kind"]),
+               "metadata map bytes mismatch")
+        index += count
+
+
+def saved_reads(names, read, prefix):
+    """Load the saved byte records without interpreting transcript filenames."""
+    table_prefix = prefix + "tables/"
+    tables = {}
+    for name in names:
+        if not name.startswith(table_prefix) or not name.endswith(".bin"):
+            continue
+        stem = name[len(table_prefix):]
+        demand(re.fullmatch(r"[0-9a-f]{16}\.bin", stem) is not None,
+               "invalid saved table filename")
+        pa = int(stem[:-4], 16)
+        demand(pa not in tables, "duplicate saved table")
+        tables[pa] = read(name)
+    metadata_name = prefix + "metadata-reads.jsonl"
+    demand(metadata_name in names, "missing saved metadata evidence")
+    metadata = [json.loads(line) for line in read(metadata_name).splitlines()]
+    demand(metadata, "missing saved metadata evidence")
+    return tables, metadata
+
+
+def check_acquisition(timeline, report, regs, rawserial, tables, metadata):
     """Validate the recorded collector protocol, not authenticate the observer."""
     demand([x["sequence"] for x in timeline] == list(range(1, len(timeline)+1)),
            "QMP order")
@@ -221,7 +341,8 @@ def check_acquisition(timeline, report, regs, rawserial):
            commands == prefix + ["pmemsave"] * reads + suffix,
            "QMP acquisition order/presence")
     demand(timeline[ring_end]["result"] == {}, "QMP stop response")
-    demand(all(x["result"]["running"] is False for x in timeline
+    demand(all(isinstance(x["result"], dict) and x["result"].get("running") is False
+               and x["result"].get("status") == "paused" for x in timeline
                if x["execute"] == "query-status"), "pause mismatch")
     demand(all(x["arguments"] == {"command-line": "info registers"} and
                x["result"] == regs for x in timeline
@@ -234,6 +355,9 @@ def check_acquisition(timeline, report, regs, rawserial):
     demand(b"".join(base64.b64decode(x["result"], validate=True) for x in timeline
                     if x["execute"] == "ringbuf-read") == rawserial
            and sha(rawserial) == report["serial_sha256"], "serial mismatch")
+    demand(type(report["tables"]) is int and report["tables"] == len(tables),
+           "saved table count mismatch")
+    check_physical_reads(timeline, tables, metadata)
 
 
 def acquisition_self_test():
@@ -245,12 +369,12 @@ def acquisition_self_test():
         ("query-uuid", None, {"UUID": launch}),
         ("ringbuf-read", {}, base64.b64encode(serial).decode()),
         ("stop", None, {}),
-        ("query-status", None, {"running": False}),
+        ("query-status", None, {"running": False, "status": "paused"}),
         ("ringbuf-read", {}, ""),
         ("query-uuid", None, {"UUID": launch}),
         ("human-monitor-command", {"command-line": "info registers"}, regs),
-        ("pmemsave", {}, {}),
-        ("query-status", None, {"running": False}),
+        ("pmemsave", {"val": PAGE, "size": PAGE, "filename": "read.bin"}, {}),
+        ("query-status", None, {"running": False, "status": "paused"}),
         ("query-uuid", None, {"UUID": launch}),
         ("human-monitor-command", {"command-line": "info registers"}, regs),
     ]
@@ -262,14 +386,15 @@ def acquisition_self_test():
     def report(rows):
         # Keep remaining identity/sequence fields coherent for structural
         # mutations, so the correct rule must reject them.
-        return dict(launch=launch, serial_sha256=sha(serial),
+        return dict(launch=launch, tables=1, serial_sha256=sha(serial),
                     serial_sequence=max(i for i, row in enumerate(rows, 1)
                                         if row[0] == "ringbuf-read"),
                     snapshot_sequence=len(rows))
 
-    check_acquisition(timeline(records), report(records), regs, serial)
+    tables = {PAGE: bytes(PAGE)}
+    check_acquisition(timeline(records), report(records), regs, serial, tables, [])
     extra = records[:2] + [("ringbuf-read", {}, "")] + records[2:]
-    check_acquisition(timeline(extra), report(extra), regs, serial)
+    check_acquisition(timeline(extra), report(extra), regs, serial, tables, [])
     controls = [
         (records[:i] + records[i+1:], "QMP acquisition order/presence")
         for i in (2, 3, 6, 7, 8, 10)
@@ -290,7 +415,7 @@ def acquisition_self_test():
 
     def reject(rows, envelope, reason):
         try:
-            check_acquisition(rows, envelope, regs, serial)
+            check_acquisition(rows, envelope, regs, serial, tables, [])
         except ValueError as exc:
             demand(str(exc) == reason, f"wrong rejection: {exc}")
         else:
@@ -304,7 +429,81 @@ def acquisition_self_test():
     bad_order = timeline(records)
     bad_order[1]["sequence"] = 1
     reject(bad_order, report(records), "QMP order")
-    print(f"QMP acquisition controls: 2 positive, {len(controls)+4} rejected")
+    reject(timeline(records[:3] + [
+        ("query-status", None, {"running": False, "status": "shutdown"})
+    ] + records[4:]), report(records), "pause mismatch")
+    print(f"QMP acquisition controls: 2 positive, {len(controls)+5} rejected")
+    physical_read_self_test()
+
+
+def physical_read_self_test():
+    from copy import deepcopy
+
+    tables = {PAGE: bytes(PAGE), 2 * PAGE: bytes(PAGE)}
+    metadata = [dict(pa=3*PAGE, size=2, hex="0102"),
+                dict(pa=3*PAGE, size=2, hex="0102")]
+    def save(pa, size):
+        return dict(execute="pmemsave", arguments=dict(val=pa, size=size,
+                    filename="read.bin"), result={})
+    rows = [save(PAGE, PAGE), save(2*PAGE, PAGE), save(3*PAGE, 2), save(3*PAGE, 2)]
+    check_physical_reads(rows, tables, metadata)
+    check_physical_reads(rows[:-1], tables, metadata[:-1])
+
+    def reject(records, saved_tables, saved_metadata, reason):
+        try:
+            check_physical_reads(records, saved_tables, saved_metadata)
+        except ValueError as exc:
+            demand(str(exc) == reason, f"wrong physical read rejection: {exc}")
+        else:
+            raise AssertionError(f"physical read control accepted: {reason}")
+
+    shifted = deepcopy(rows)
+    shifted[1]["arguments"]["val"] += PAGE
+    reject(shifted, tables, metadata, "physical read address/size mismatch")
+    wrong_size = deepcopy(rows)
+    wrong_size[-1]["arguments"]["size"] = 1
+    reject(wrong_size, tables, metadata, "physical read address/size mismatch")
+    failed = deepcopy(rows)
+    failed[0]["result"] = {"error": "failed"}
+    reject(failed, tables, metadata, "physical read unsuccessful")
+    reject(rows[1:], tables, metadata, "missing table read evidence")
+    reject(rows[:-1], tables, metadata, "missing metadata read evidence")
+    reject(rows + [rows[-1]], tables, metadata, "extra metadata read")
+    reject(rows[:1] + rows, tables, metadata, "duplicate table read")
+    reject(rows, {PAGE: b"", 2*PAGE: bytes(PAGE)}, metadata, "invalid saved table bytes")
+    reject(rows, tables, metadata[:1] + [dict(metadata[1], hex="ff02")],
+           "contradictory saved bytes")
+    reject(rows, tables, metadata[:1] + [dict(metadata[1], hex="01")],
+           "invalid saved metadata bytes")
+    print("Physical read controls: 2 positive, 10 rejected")
+    # A transcript plus duplicated saved row still conflicts with the role list;
+    # a paired omission is likewise incomplete relative to that list.
+    names = [
+        "embers_rust_kernel::boot_addresses::EXECUTABLE_ADDRESS_REQUEST",
+        "executable-address-response",
+        "embers_rust_kernel::boot_addresses::HHDM_REQUEST",
+        "hhdm-response",
+        "embers_rust_kernel::boot_memory::MEMORY_MAP_REQUEST",
+        "memory-map-response", "memory-map-pointer-array", "memory-map-entry-0",
+    ]
+    roles = {name: [dict(pa=(i+4)*PAGE, size=24)] for i, name in enumerate(names)}
+    report = dict(roles=roles, boot_map=[dict(base=PAGE, length=PAGE, kind=5)])
+    saved = [dict(**roles[name][0], hex=bytes(24).hex()) for name in names]
+    saved[-1]["hex"] = struct.pack("<QQQ", PAGE, PAGE, 5).hex()
+    check_metadata_inventory(report, saved)
+    for changed, reason in (
+        (saved[:-1], "metadata role/read mismatch"),
+        (saved + [saved[-1]], "metadata role/read mismatch"),
+        (saved[:-1] + [dict(saved[-1], hex=bytes(24).hex())],
+         "metadata map bytes mismatch"),
+    ):
+        try:
+            check_metadata_inventory(report, changed)
+        except ValueError as exc:
+            demand(str(exc) == reason, f"wrong metadata rejection: {exc}")
+        else:
+            raise AssertionError(f"metadata inventory control accepted: {reason}")
+    print("Metadata inventory controls: 1 positive, 3 rejected")
 
 
 def check_launch(z, label, symbols):
@@ -314,12 +513,11 @@ def check_launch(z, label, symbols):
     rawserial = z.read(prefix+"serial.bin")
     text = rawserial.decode("ascii").replace("\r\n","\n")
     timeline = [json.loads(x) for x in z.read(prefix+"qmp.jsonl").splitlines()]
-    check_acquisition(timeline, r, regs, rawserial)
+    tables, metadata = saved_reads(z.namelist(), z.read, prefix)
+    check_acquisition(timeline, r, regs, rawserial, tables, metadata)
+    check_metadata_inventory(r, metadata)
     demand(int(single(r"\bCR3=([0-9a-fA-F]+)", regs),16) == r["cr3"] ==
            int(single(r"^PAGING: inherited CR3 raw = (0x[0-9a-f]+)$",text),16), "CR3 mismatch")
-    table_prefix = prefix + "tables/"
-    tables = {int(Path(n).stem,16): z.read(n) for n in z.namelist()
-              if n.startswith(table_prefix) and n.endswith(".bin")}
     nxe = bool(int(single(r"\bEFER=([0-9a-fA-F]+)", regs),16) & (1<<11))
     leaves = decode(tables, r["cr3"] & ADDR, r["physical_bits"], nxe)
     demand(leaves == report_leaves(r) and len(tables) == r["tables"], "recorded/raw leaf mismatch")
@@ -402,7 +600,10 @@ def main():
             report = json.loads((path / "inventory.json").read_bytes())
             regs = (path / "registers.txt").read_bytes().decode("ascii")
             serial = (path / "serial.bin").read_bytes()
-            check_acquisition(timeline, report, regs, serial)
+            names = [f.relative_to(path).as_posix() for f in path.rglob("*") if f.is_file()]
+            tables, metadata = saved_reads(names, lambda n: (path / n).read_bytes(), "")
+            check_acquisition(timeline, report, regs, serial, tables, metadata)
+            check_metadata_inventory(report, metadata)
             print(f"{label}: acquisition transcript validated (not ownership or stack extent)")
         return
     if args.archives is None:
