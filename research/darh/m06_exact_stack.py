@@ -15,6 +15,7 @@ import sys
 import tempfile
 import zipfile
 
+from m06_rsp_cfg import Image, walk
 from m06_retained_bounds import (
     ADDR, PAGE, RAM, U64, by_va, decode, demand, map_kind, overlap,
     report_leaves, sha, single,
@@ -66,6 +67,40 @@ def exact_binary(elf):
            rw["vaddr"] <= ist < ist + size <= rw["vaddr"] + rw["memsz"],
            "invalid ELF IST1 extent")
     return df, ist, size
+
+
+def modeled_fault_depth(normal_depth, software_extra, error_code, alignment_slack):
+    """Separate hypothetical single-fault frame arithmetic from observation."""
+    demand(type(error_code) is bool and 0 <= alignment_slack <= 15 and
+           normal_depth >= 0 and software_extra >= 0, "invalid fault model input")
+    # Intel SDM Vol. 3A, interrupt stack frame in 64-bit mode:
+    # five eight-byte slots, plus an error code
+    # for the modeled GP/PF/DF path. Alignment may consume up to 15 bytes.
+    return normal_depth + alignment_slack + 5 * 8 + 8 * error_code + software_extra
+
+
+def modeled_paths(path):
+    """Reuse the bounded CFG walk, not a proof of all stack memory accesses."""
+    image = Image("post-155-default", path)
+    whole = walk(image, image.entry, 8)
+    # Initial eight bytes are the assumed dummy return slot; this is depth
+    # from conditional top, not entry RSP. The walker tracks RSP transitions.
+    peak = whole[0][0]
+    demand(peak == 1368 and whole[0][1] == 0xffffffff80002090,
+           "reviewed CFG peak mismatch")
+    extras = {}
+    for name in ("ud", "gp", "pf", "df"):
+        start = image.sym[f"embers_{name}_stub"]
+        extras[name] = max(walk(image, start, r)[0][0] - r for r in range(16))
+    demand(extras == dict.fromkeys(("ud", "gp", "pf", "df"), 23),
+           "reviewed stub depth mismatch")
+    # Use independent worst alignment overhead and stub residue, intentionally
+    # overestimating their joint effect. No nesting, pre-IDT faults, NMI or
+    # unknown memory aliases are covered by this illustrative arithmetic.
+    ordinary = max(modeled_fault_depth(peak, extras[n], n != "ud", 15)
+                   for n in ("ud", "gp", "pf"))
+    ist = modeled_fault_depth(0, extras["df"], True, 15)
+    return peak, whole[1], whole[2], ordinary, ist
 
 
 def stack_window(early, paused, direct):
@@ -139,7 +174,17 @@ def audit(path):
         demand(build.startswith("commit=" + HEAD + "\nprofile=default\n") and
                image["elf_sha256"] == ELF and image["feature"] == "default" and
                image["cpu"] == "max" and image["ram"] == RAM, "build identity mismatch")
-        df, ist, size = exact_binary(archive.read(PREFIX + "kernel.elf"))
+        elf = archive.read(PREFIX + "kernel.elf")
+        df, ist, size = exact_binary(elf)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "kernel.elf"
+            path.write_bytes(elf)
+            peak, states, pcs, ordinary, df_depth = modeled_paths(path)
+        print(f"Conditional CFG peak from stack top={peak} bytes "
+              f"({states} states, {pcs} instruction addresses); "
+              f"single-fault arithmetic: ordinary={ordinary}, DF IST={df_depth} bytes")
+        print("Model excludes arbitrary stack memory operands/aliases, nesting, "
+              "pre-IDT faults and unsupported events; not a stack capacity proof.")
         print(f"Exact ELF DF entry={df:#x}; IST storage=[{ist:#x},{ist+size:#x})")
         for launch in ("launch-a", "launch-b"):
             root = PREFIX + launch + "/"
@@ -203,7 +248,13 @@ def self_test():
     stack = [(virt+i*PAGE, phys+i*PAGE, PAGE, True, False, True) for i in range(4, 9)]
     demand(exception_mappings([code, *stack], phys, virt, df, ist, size) == 5,
            "incorrect IST partial-page coverage")
+    demand(modeled_fault_depth(1368, 23, True, 15) == 1454 and
+           modeled_fault_depth(0, 23, True, 15) == 86 and
+           modeled_fault_depth(1368, 23, False, 15) == 1446,
+           "single-fault arithmetic mismatch")
     cases = [
+        (lambda: modeled_fault_depth(0, 23, True, 16), "invalid fault model input"),
+        (lambda: modeled_fault_depth(0, 23, 1, 0), "invalid fault model input"),
         (lambda: exact_binary(b"not the ELF"), "ELF digest mismatch"),
         (lambda: stack_window(early, early-16, direct), "early and paused RSP mismatch"),
         (lambda: stack_window(early+8, early, direct), "invalid conditional stack bounds"),
@@ -227,7 +278,7 @@ def self_test():
             demand(str(error) == reason, f"unexpected rejection: {error}")
         else:
             raise AssertionError(f"accepted control: {reason}")
-    print(f"Exact stack reference: 4 positive, {len(cases)} rejected (host fixtures)")
+    print(f"Exact stack reference: 5 positive, {len(cases)} rejected (host fixtures)")
 
 
 if __name__ == "__main__":
