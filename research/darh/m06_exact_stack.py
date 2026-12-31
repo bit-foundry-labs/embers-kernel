@@ -167,6 +167,100 @@ def reviewed_copy_ranges(image, survey):
     return source, temporary
 
 
+def aliased_write_interval(base, size, register, op, args):
+    """Decode one reviewed literal write through a known stack-derived base."""
+    width = {"BYTE": 1, "WORD": 2, "DWORD": 4, "QWORD": 8}
+    match = re.fullmatch(
+        r"(BYTE|WORD|DWORD|QWORD) PTR \[" + register +
+        r"(?:\+(0x[0-9a-f]+))?\],.+", args)
+    demand(op == "mov" and match is not None, "unsupported aliased stack write")
+    kind, displacement = match.groups()
+    offset = int(displacement, 16) if displacement else 0
+    end = offset + width[kind]
+    demand(0 <= offset < end <= size, "aliased stack write outside object")
+    demand(-MINIMUM <= base + offset < base + end <= 0,
+           "aliased stack write outside window")
+    return base + offset, base + end
+
+
+def reviewed_stack_dependencies(image, survey):
+    """Bound known descriptor operands and hidden result-slot writes.
+
+    This deliberately does not implement register provenance or prove all
+    paths preserve base registers. All addresses/assumptions are for the pin.
+    """
+    def anchor(pc, op, args, depth=None):
+        demand(pc in image.ins and
+               (image.ins[pc][0], image.ins[pc][1].split("#", 1)[0].strip()) ==
+               (op, args), "reviewed stack dependency anchor mismatch")
+        if depth is not None:
+            demand(survey.depths.get(pc) == {depth},
+                   "reviewed stack dependency depth mismatch")
+
+    # The 64-bit pseudo-descriptor is a packed 2-byte limit + 8-byte base.
+    # These are operands used to load descriptor registers, not the actual
+    # subsequently active GDT and IDT storage or validated descriptor bytes.
+    descriptor_operands = []
+    for lea, load, op, displacement in (
+        (0xffffffff800004d1, 0xffffffff800004d9, "lgdt", 0x240),
+        (0xffffffff8000075a, 0xffffffff8000075f, "lidt", 0x18),
+    ):
+        anchor(lea, "lea", f"rax,[rsp+{displacement:#x}]", 1152)
+        anchor(load, op, "[rax]", 1152)
+        demand(image.next.get(lea) == load, "descriptor operand not adjacent")
+        descriptor_operands.append(copy_interval(1152, displacement, 10))
+
+    # The caller passes the address of a hidden result slot through RDI,
+    # retained as RBX in check_boot_memory. That function in turn passes a
+    # smaller result slot through RDI to initial_frame_pool twice.
+    anchor(0xffffffff80000c65, "lea", "rbx,[rsp+0x18]", 1152)
+    anchor(0xffffffff80000c6a, "mov", "rdi,rbx", 1152)
+    anchor(0xffffffff80000c6d, "call",
+           "ffffffff80000ea0 <embers_rust_kernel::check_boot_memory>", 1152)
+    anchor(0xffffffff80000eae, "mov", "rbx,rdi", 1264)
+    for lea, call in ((0xffffffff80000eb1, 0xffffffff80000eb6),
+                      (0xffffffff80000ed8, 0xffffffff80000edd)):
+        anchor(lea, "lea", "rdi,[rsp+0x8]", 1264)
+        anchor(call, "call", "ffffffff80000070 <embers_rust_kernel::boot_memory::initial_frame_pool>", 1264)
+        demand(image.next.get(lea) == call, "result slot operand not adjacent")
+
+    result = copy_interval(1152, 0x18, 0x228)
+    pool = copy_interval(1264, 0x8, 0x20)
+    if_result = image.sym["embers_rust_kernel::check_boot_memory"]
+    if_pool = image.sym["embers_rust_kernel::boot_memory::initial_frame_pool"]
+
+    def writes(begin, end, register, interval):
+        found = []
+        for pc in sorted(survey.depths):
+            if not begin <= pc < end:
+                continue
+            op, args = image.ins[pc]
+            args = args.split("#", 1)[0].strip()
+            if re.search(r"\[[^\]]*\b" + register + r"\b", args):
+                found.append(aliased_write_interval(interval[0], interval[1]-interval[0],
+                                                   register, op, args))
+        demand(found and min(a for a, _ in found) == interval[0] and
+               max(b for _, b in found) == interval[1],
+               "reviewed result write extent mismatch")
+        return len(found)
+
+    result_writes = writes(if_result, image.sym["embers_rust_kernel::serial_write_hex"],
+                           "rbx", result)
+    pool_writes = writes(if_pool, image.entry, "rdi", pool)
+    demand((result_writes, pool_writes) == (24, 10),
+           "reviewed result write site count mismatch")
+    # The 536-byte memcpy covers only the first part of the 552-byte slot.
+    # Two explicit loads account for the remaining sixteen bytes.
+    anchor(0xffffffff80000c88, "mov", "r14,QWORD PTR [rsp+0x230]", 1152)
+    anchor(0xffffffff80000c90, "mov", "rbx,QWORD PTR [rsp+0x238]", 1152)
+    source, temporary = reviewed_copy_ranges(image, survey)
+    tail = (source[1], result[1])
+    demand(source[0] == result[0] and tail[1]-tail[0] == 16 and
+           tail == copy_interval(1152, 0x230, 16) and result[1] == temporary[0],
+           "reviewed result tail mismatch")
+    return descriptor_operands, result, result_writes, pool, pool_writes, tail
+
+
 def modeled_paths(path):
     """Reuse the bounded CFG walk, not a proof of all stack memory accesses."""
     image = Image("post-155-default", path)
@@ -199,6 +293,29 @@ def modeled_paths(path):
     print(f"Reviewed 536-byte memcpy ranges from conditional top: "
           f"source={source}, temporary={temporary}; second source=temporary, "
           "destination=static KERNEL_STATE (RBX preserved, direction flag clear assumed)")
+    desc, result, result_writes, pool, pool_writes, tail = reviewed_stack_dependencies(image, survey)
+    print(f"Reviewed LGDT/LIDT 10-byte operands: {desc}; "
+          f"hidden boot result={result} ({result_writes} write sites), "
+          f"pool result={pool} ({pool_writes} write sites), two scalar tail loads={tail}")
+    altered_alias = copy(image)
+    altered_alias.ins = dict(image.ins)
+    altered_alias.ins[0xffffffff80001328] = ("mov", "QWORD PTR [rbx+0x228],r15")
+    altered_desc = copy(image)
+    altered_desc.ins = dict(image.ins)
+    altered_desc.ins[0xffffffff8000075f] = ("lidt", "[rcx]")
+    missing_write = copy(image)
+    missing_write.ins = dict(image.ins)
+    missing_write.ins[0xffffffff80001270] = ("nop", "")
+    for altered, reason in ((altered_alias, "aliased stack write outside object"),
+                            (altered_desc, "reviewed stack dependency anchor mismatch"),
+                            (missing_write, "reviewed result write site count mismatch")):
+        try:
+            reviewed_stack_dependencies(altered, survey)
+        except ValueError as error:
+            demand(str(error) == reason, f"unexpected dependency rejection: {error}")
+        else:
+            raise AssertionError(f"accepted dependency mutation: {reason}")
+    print("Stack dependency controls: 3 rejected (in-memory instruction mutations)")
     extras = {}
     for name in ("ud", "gp", "pf", "df"):
         start = image.sym[f"embers_{name}_stub"]
@@ -377,7 +494,15 @@ def self_test():
     demand(copy_interval(1152, 0x18, 0x218) == (-1128, -592)
            and copy_interval(1152, 0x240, 0x218) == (-576, -40),
            "copy interval arithmetic mismatch")
+    demand(aliased_write_interval(-32, 32, "rbx", "mov", "QWORD PTR [rbx+0x18],rax")
+           == (-8, 0), "aliased write width mismatch")
     cases = [
+        (lambda: aliased_write_interval(-32, 32, "rbx", "mov", "QWORD PTR [rbx+0x1c],rax"),
+         "aliased stack write outside object"),
+        (lambda: aliased_write_interval(-32, 32, "rbx", "mov", "QWORD PTR [rbx+rax*8],rax"),
+         "unsupported aliased stack write"),
+        (lambda: aliased_write_interval(-32, 32, "rbx", "mov", "rax,QWORD PTR [rbx]"),
+         "unsupported aliased stack write"),
         (lambda: copy_interval(32, 24, 16), "stack copy outside window"),
         (lambda: copy_interval(32, 0, 0), "stack copy outside window"),
         (lambda: direct_stack_operands(4 * PAGE, "mov", "rax,QWORD PTR [rsp-0x8]", 4 * PAGE),
@@ -415,7 +540,7 @@ def self_test():
             demand(str(error) == reason, f"unexpected rejection: {error}")
         else:
             raise AssertionError(f"accepted control: {reason}")
-    print(f"Exact stack reference: 8 positive, {len(cases)} rejected (host fixtures)")
+    print(f"Exact stack reference: 9 positive, {len(cases)} rejected (host fixtures)")
 
 
 if __name__ == "__main__":
