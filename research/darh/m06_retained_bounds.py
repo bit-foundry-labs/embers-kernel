@@ -348,6 +348,11 @@ def check_acquisition(timeline, report, regs, rawserial, tables, metadata):
     demand(ring_end > 1 and reads > 0 and
            commands == prefix + ["pmemsave"] * reads + suffix,
            "QMP acquisition order/presence")
+    # A collector record represents a successful response only. A retained
+    # result plus an error is contradictory, including for the pause/identity
+    # samples that bracket physical reads. Keep the read-specific rejection.
+    demand(all("error" not in x and "result" in x for x in timeline
+               if x["execute"] != "pmemsave"), "QMP acquisition response unsuccessful")
     demand(timeline[ring_end]["result"] == {}, "QMP stop response")
     demand(all(isinstance(x["result"], dict) and x["result"].get("running") is False
                and x["result"].get("status") == "paused" for x in timeline
@@ -440,7 +445,17 @@ def acquisition_self_test():
     reject(timeline(records[:3] + [
         ("query-status", None, {"running": False, "status": "shutdown"})
     ] + records[4:]), report(records), "pause mismatch")
-    print(f"QMP acquisition controls: 2 positive, {len(controls)+5} rejected")
+    # A plausible success payload must not conceal a failed command.
+    for command in ("stop", "query-status", "query-uuid",
+                    "human-monitor-command", "ringbuf-read"):
+        contradictory = timeline(records)
+        next(row for row in contradictory if row["execute"] == command)["error"] = {
+            "class": "GenericError", "desc": "fixture failure"}
+        reject(contradictory, report(records), "QMP acquisition response unsuccessful")
+    missing_result = timeline(records)
+    del missing_result[3]["result"]
+    reject(missing_result, report(records), "QMP acquisition response unsuccessful")
+    print(f"QMP acquisition controls: 2 positive, {len(controls)+11} rejected")
     physical_read_self_test()
 
 
