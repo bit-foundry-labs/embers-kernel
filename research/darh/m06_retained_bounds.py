@@ -269,9 +269,12 @@ def check_physical_reads(timeline, tables, metadata):
     demand(metadata_index == len(expected_metadata), "missing metadata read evidence")
 
 
-def check_metadata_inventory(report, metadata):
+def check_metadata_inventory(report, metadata, *, pinned_historical=False):
     """Cross-check saved bytes against the declared metadata role order.
 
+    The historical format omitted both HHDM reads; its static HHDM request
+    role was still listed. Only the SHA-pinned historical archive path may
+    request that limited inventory. Fresh acquisition remains strict.
     This is not a proof that the declared inventory is exhaustive (#171).
     """
     roles = report["roles"]
@@ -283,6 +286,11 @@ def check_metadata_inventory(report, metadata):
         "embers_rust_kernel::boot_memory::MEMORY_MAP_REQUEST",
         "memory-map-response", "memory-map-pointer-array",
     ]
+    if pinned_historical:
+        demand(names[2] in roles and roles[names[2]] and names[3] not in roles,
+               "historical metadata schema mismatch")
+        names = names[:2] + names[4:]
+    prefix_count = len(names)
     regions = report["boot_map"]
     demand(0 < len(regions) <= 128, "invalid metadata map count")
     names.extend(f"memory-map-entry-{i}" for i in range(len(regions)))
@@ -293,7 +301,7 @@ def check_metadata_inventory(report, metadata):
     demand([(row["pa"], row["size"]) for row in metadata] == expected,
            "metadata role/read mismatch")
     # Each map entry's retained bytes must agree with the decoded boot map.
-    index = sum(len(roles[name]) for name in names[:7])
+    index = sum(len(roles[name]) for name in names[:prefix_count])
     for i, region in enumerate(regions):
         count = len(roles[f"memory-map-entry-{i}"])
         data = b"".join(bytes.fromhex(row["hex"]) for row in metadata[index:index+count])
@@ -503,10 +511,30 @@ def physical_read_self_test():
             demand(str(exc) == reason, f"wrong metadata rejection: {exc}")
         else:
             raise AssertionError(f"metadata inventory control accepted: {reason}")
-    print("Metadata inventory controls: 1 positive, 3 rejected")
+    # Pinned legacy format has the static HHDM request mapping but no saved
+    # HHDM request/response read records. Never infer this profile from absence.
+    legacy_roles = dict(roles)
+    del legacy_roles["hhdm-response"]
+    legacy = dict(report, roles=legacy_roles)
+    legacy_saved = saved[:2] + saved[4:]
+    check_metadata_inventory(legacy, legacy_saved, pinned_historical=True)
+    for envelope, rows, old, reason in (
+        (legacy, legacy_saved, False, "missing metadata role evidence"),
+        (report, saved, True, "historical metadata schema mismatch"),
+        (legacy, legacy_saved[:-1], True, "metadata role/read mismatch"),
+        (legacy, saved, True, "metadata role/read mismatch"),
+    ):
+        try:
+            check_metadata_inventory(envelope, rows, pinned_historical=old)
+        except ValueError as exc:
+            demand(str(exc) == reason, f"wrong historical metadata rejection: {exc}")
+        else:
+            raise AssertionError(f"historical metadata control accepted: {reason}")
+    print("Metadata inventory controls: 2 positive, 7 rejected")
 
 
 def check_launch(z, label, symbols):
+    """Called only after the historical ZIP and exact ELF pins are verified."""
     prefix = PREFIX + label + "/"
     r = json.loads(z.read(prefix+"inventory.json"))
     regs = z.read(prefix+"registers.txt").decode("ascii")
@@ -515,13 +543,14 @@ def check_launch(z, label, symbols):
     timeline = [json.loads(x) for x in z.read(prefix+"qmp.jsonl").splitlines()]
     tables, metadata = saved_reads(z.namelist(), z.read, prefix)
     check_acquisition(timeline, r, regs, rawserial, tables, metadata)
-    check_metadata_inventory(r, metadata)
+    check_metadata_inventory(r, metadata, pinned_historical=True)
     demand(int(single(r"\bCR3=([0-9a-fA-F]+)", regs),16) == r["cr3"] ==
            int(single(r"^PAGING: inherited CR3 raw = (0x[0-9a-f]+)$",text),16), "CR3 mismatch")
     nxe = bool(int(single(r"\bEFER=([0-9a-fA-F]+)", regs),16) & (1<<11))
     leaves = decode(tables, r["cr3"] & ADDR, r["physical_bits"], nxe)
     demand(leaves == report_leaves(r) and len(tables) == r["tables"], "recorded/raw leaf mismatch")
     result = observe_window(leaves,r,regs,text,symbols)
+    result["metadata_evidence"] = "pinned historical: HHDM read bytes unavailable"
     # Audit every listed role's backing and physical aliases (not proof the role list is complete).
     count = 0
     for rows in r["roles"].values():
