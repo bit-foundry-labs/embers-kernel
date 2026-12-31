@@ -10,9 +10,24 @@ We're investigating what the kernel should control when applications and AI agen
 
 [Research Atlas](docs/research/ARCHITECTURE_MATRIX.md) · [Obsidian research bridge](docs/research/OBSIDIAN_BRIDGE.md) · [Start learning](docs/learning/README.md) · [Validation Lab](https://embers-kernel-validation-lab.brittneyleighb.chatgpt.site) · [Contribute](CONTRIBUTING.md) · [Research roadmap](docs/CONTRIBUTOR_ROADMAP.md) · [Open issues](https://github.com/bit-foundry-labs/embers-kernel/issues) · [Contributor launch milestone](https://github.com/bit-foundry-labs/embers-kernel/issues/24)
 
-## Independent reviewers wanted
+## Help Embers take over paging
 
-**Our current priority is Milestone 06 (M06): taking ownership of paging without losing access to live kernel state.** M06 is Embers' own roadmap label, not a standard industry term. Embers still uses Limine's page tables. Before replacing them, we need evidence that page-table frames are accounted for, the old stack stays live through its last use, and every required mapping will survive the transition.
+[Milestone 06 (M06)](https://github.com/bit-foundry-labs/embers-kernel/issues/110) is our project’s name for moving from Limine’s page tables to our own. Which parts of memory must stay accessible during the switch? How can we tell that every observation came from the same boot?
+
+**Pick one question to investigate.** Each issue includes a host test you can run without booting QEMU. A reproducible finding is welcome even if you don’t submit code.
+
+| If you enjoy… | Start here | First experiment |
+| --- | --- | --- |
+| Python and test fixtures | [#167 · Check QEMU memory reads](https://github.com/bit-foundry-labs/embers-kernel/issues/167) | Change one recorded address by 4 KiB. Can the checker tell that the saved bytes came from a different page? |
+| Rust and memory layout | [#168 · Map live kernel objects](https://github.com/bit-foundry-labs/embers-kernel/issues/168) | Show how a 16 KiB stack can span five 4 KiB pages. Which objects share its boundary pages? |
+| x86-64 paging | [#169 · Check page permissions](https://github.com/bit-foundry-labs/embers-kernel/issues/169) | Map one physical frame at two virtual addresses. Can one mapping write to code that the other can execute? |
+| Assembly and calling conventions | [#170 · Trace boot stack use](https://github.com/bit-foundry-labs/embers-kernel/issues/170) | Annotate the first instructions of one kernel build. How much stack use can you infer from the saved stack pointer? |
+
+Comment on the issue with the case you’re taking. [Share your findings](#help-build-it) there or link a focused PR. New to kernels? Start with the [boot-path walkthrough](https://github.com/bit-foundry-labs/embers-kernel/issues/89).
+
+**Waiting on evidence.** [Frame ownership reconciliation](https://github.com/bit-foundry-labs/embers-kernel/issues/171) and [offline replacement page tables](https://github.com/bit-foundry-labs/embers-kernel/issues/172) are open for design feedback. Their issue descriptions list the prerequisites for implementation.
+
+## Independent reviewers wanted
 
 **[Help wanted: independent specialist review (#164)](https://github.com/bit-foundry-labs/embers-kernel/issues/164).** Pick a bounded model, an ABI/stack assumption, or a capture/paging evidence check. Partial reviews with reproducible findings are welcome.
 
