@@ -290,7 +290,6 @@ def check_metadata_inventory(report, metadata, *, pinned_historical=False):
         demand(names[2] in roles and roles[names[2]] and names[3] not in roles,
                "historical metadata schema mismatch")
         names = names[:2] + names[4:]
-    prefix_count = len(names)
     regions = report["boot_map"]
     demand(0 < len(regions) <= 128, "invalid metadata map count")
     names.extend(f"memory-map-entry-{i}" for i in range(len(regions)))
@@ -300,14 +299,65 @@ def check_metadata_inventory(report, metadata, *, pinned_historical=False):
         expected.extend((row["pa"], row["size"]) for row in roles[name])
     demand([(row["pa"], row["size"]) for row in metadata] == expected,
            "metadata role/read mismatch")
-    # Each map entry's retained bytes must agree with the decoded boot map.
-    index = sum(len(roles[name]) for name in names[:prefix_count])
-    for i, region in enumerate(regions):
-        count = len(roles[f"memory-map-entry-{i}"])
-        data = b"".join(bytes.fromhex(row["hex"]) for row in metadata[index:index+count])
-        demand(data == struct.pack("<QQQ", region["base"], region["length"], region["kind"]),
-               "metadata map bytes mismatch")
+
+    # Reassemble each role in virtual order; a role may cross a page and
+    # its physical fragments need not be contiguous. The saved byte records
+    # have already been checked against the successful read intervals.
+    data, addresses = {}, {}
+    index = 0
+    for name in names:
+        rows = roles[name]
+        first = rows[0].get("va")
+        demand(type(first) is int and 0 < first < U64 and first % 8 == 0,
+               "metadata role virtual extent")
+        end = first
+        for row in rows:
+            demand(row.get("va") == end and type(row["size"]) is int and
+                   0 < row["size"] <= PAGE and end + row["size"] <= U64,
+                   "metadata role virtual extent")
+            end += row["size"]
+        count = len(rows)
+        data[name] = b"".join(bytes.fromhex(row["hex"]) for row in metadata[index:index+count])
+        demand(len(data[name]) == end - first, "metadata role byte extent")
+        addresses[name] = first
         index += count
+
+    def words(*values):
+        demand(all(type(v) is int and 0 <= v < U64 for v in values),
+               "invalid metadata word")
+        return struct.pack(f"<{len(values)}Q", *values)
+
+    # Exact revision-zero repr(C) layouts in boot_addresses.rs and
+    # boot_memory.rs. Compare against declared roles/report, not against
+    # another version of the mutated bytes. This cannot authenticate
+    # the pointer targets or establish completeness of the role list.
+    def request(name, feature_id, target):
+        demand(data[name] == words(0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+                                   *feature_id, 0, addresses[target]),
+               "metadata request ABI/pointer mismatch")
+
+    request("embers_rust_kernel::boot_addresses::EXECUTABLE_ADDRESS_REQUEST",
+            (0x71ba76863cc55f63, 0xb2644a48c516a487), "executable-address-response")
+    demand(data["executable-address-response"] ==
+           words(0, report.get("physical_base"), report.get("virtual_base")),
+           "metadata executable response mismatch")
+    if not pinned_historical:
+        request("embers_rust_kernel::boot_addresses::HHDM_REQUEST",
+                (0x48dcf1cb8ad2b852, 0x63984e959a98244b), "hhdm-response")
+        demand(data["hhdm-response"] == words(0, report.get("hhdm_offset")),
+               "metadata HHDM response mismatch")
+    request("embers_rust_kernel::boot_memory::MEMORY_MAP_REQUEST",
+            (0x67cf3d9d378a806f, 0xe304acdfc50c3c62), "memory-map-response")
+    demand(data["memory-map-response"] ==
+           words(0, len(regions), addresses["memory-map-pointer-array"]),
+           "metadata map response mismatch")
+    demand(data["memory-map-pointer-array"] ==
+           words(*(addresses[f"memory-map-entry-{i}"] for i in range(len(regions)))),
+           "metadata map pointer array mismatch")
+    for i, region in enumerate(regions):
+        demand(data[f"memory-map-entry-{i}"] ==
+               words(region["base"], region["length"], region["kind"]),
+               "metadata map bytes mismatch")
 
 
 def saved_reads(names, read, prefix):
@@ -509,10 +559,27 @@ def physical_read_self_test():
         "embers_rust_kernel::boot_memory::MEMORY_MAP_REQUEST",
         "memory-map-response", "memory-map-pointer-array", "memory-map-entry-0",
     ]
-    roles = {name: [dict(pa=(i+4)*PAGE, size=24)] for i, name in enumerate(names)}
-    report = dict(roles=roles, boot_map=[dict(base=PAGE, length=PAGE, kind=5)])
-    saved = [dict(**roles[name][0], hex=bytes(24).hex()) for name in names]
-    saved[-1]["hex"] = struct.pack("<QQQ", PAGE, PAGE, 5).hex()
+    va = 0xffff800000000000
+    physical, virtual = 0x100000, 0xffffffff80000000
+    payloads = [
+        struct.pack("<6Q", 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+                    0x71ba76863cc55f63, 0xb2644a48c516a487, 0, va+5*PAGE),
+        struct.pack("<3Q", 0, physical, virtual),
+        struct.pack("<6Q", 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+                    0x48dcf1cb8ad2b852, 0x63984e959a98244b, 0, va+7*PAGE),
+        struct.pack("<2Q", 0, va),
+        struct.pack("<6Q", 0xc7b1dd30df4c8b88, 0x0a82e883a194f07b,
+                    0x67cf3d9d378a806f, 0xe304acdfc50c3c62, 0, va+9*PAGE),
+        struct.pack("<3Q", 0, 1, va+10*PAGE),
+        struct.pack("<Q", va+11*PAGE),
+        struct.pack("<3Q", PAGE, PAGE, 5),
+    ]
+    roles = {name: [dict(va=va+(i+4)*PAGE, pa=(i+4)*PAGE, size=len(payload))]
+             for i, (name, payload) in enumerate(zip(names, payloads))}
+    report = dict(roles=roles, boot_map=[dict(base=PAGE, length=PAGE, kind=5)],
+                  physical_base=physical, virtual_base=virtual, hhdm_offset=va)
+    saved = [dict(pa=roles[name][0]["pa"], size=len(payload), hex=payload.hex())
+             for name, payload in zip(names, payloads)]
     check_metadata_inventory(report, saved)
     for changed, reason in (
         (saved[:-1], "metadata role/read mismatch"),
@@ -545,7 +612,75 @@ def physical_read_self_test():
             demand(str(exc) == reason, f"wrong historical metadata rejection: {exc}")
         else:
             raise AssertionError(f"historical metadata control accepted: {reason}")
-    print("Metadata inventory controls: 2 positive, 7 rejected")
+    # Independent in-memory word mutations: each leaves all read intervals
+    # and other metadata intact, exactly the fail-open class from archive replay.
+    def mutate(index, offset, value):
+        changed = deepcopy(saved)
+        payload = bytearray.fromhex(changed[index]["hex"])
+        struct.pack_into("<Q", payload, offset, value)
+        changed[index]["hex"] = payload.hex()
+        return changed
+
+    controls = (
+        (1, 8, physical+PAGE, "metadata executable response mismatch"),
+        (1, 16, virtual+PAGE, "metadata executable response mismatch"),
+        (1, 0, 1, "metadata executable response mismatch"),
+        (3, 8, va+PAGE, "metadata HHDM response mismatch"),
+        (3, 0, 1, "metadata HHDM response mismatch"),
+        (5, 8, 2, "metadata map response mismatch"),
+        (5, 16, va+12*PAGE, "metadata map response mismatch"),
+        (0, 40, 0, "metadata request ABI/pointer mismatch"),
+        (0, 0, 0, "metadata request ABI/pointer mismatch"),
+        (2, 40, 0, "metadata request ABI/pointer mismatch"),
+        (4, 40, 0, "metadata request ABI/pointer mismatch"),
+        (6, 0, 0, "metadata map pointer array mismatch"),
+    )
+    def rejected(envelope, records, reason, old=False):
+        try:
+            check_metadata_inventory(envelope, records, pinned_historical=old)
+        except ValueError as exc:
+            demand(str(exc) == reason, f"wrong metadata rejection: {exc}")
+        else:
+            raise AssertionError(f"metadata control accepted: {reason}")
+
+    for i, offset, value, reason in controls:
+        rejected(report, mutate(i, offset, value), reason)
+    bad = mutate(1, 8, physical+PAGE)
+    rejected(legacy, bad[:2] + bad[4:], "metadata executable response mismatch", True)
+
+    # The virtual response crosses a page, but backing fragments are
+    # deliberately disjoint. The pointer is a VA, never compared to PA.
+    split = deepcopy(report)
+    address = va + 20*PAGE - 8
+    split["roles"][names[1]] = [
+        dict(va=address, pa=20*PAGE-8, size=8),
+        dict(va=address+8, pa=30*PAGE, size=16),
+    ]
+    rows = mutate(0, 40, address)
+    rows[1:2] = [dict(pa=20*PAGE-8, size=8, hex=payloads[1][:8].hex()),
+                 dict(pa=30*PAGE, size=16, hex=payloads[1][8:].hex())]
+    check_metadata_inventory(split, rows)
+    gap = deepcopy(split)
+    gap["roles"][names[1]][1]["va"] += 8
+    rejected(gap, rows, "metadata role virtual extent")
+    # Distinct map entries cannot be swapped merely because the count
+    # and all per-entry saved bytes still match the declared map.
+    multiple = deepcopy(report)
+    multiple["boot_map"].append(dict(base=2*PAGE, length=PAGE, kind=0))
+    multiple["roles"]["memory-map-entry-1"] = [
+        dict(va=va+12*PAGE, pa=12*PAGE, size=24)]
+    multiple["roles"][names[6]][0]["size"] = 16
+    sequence = mutate(5, 8, 2)
+    sequence[6] = dict(pa=10*PAGE, size=16,
+                       hex=struct.pack("<2Q", va+11*PAGE, va+12*PAGE).hex())
+    sequence.append(dict(pa=12*PAGE, size=24,
+                         hex=struct.pack("<3Q", 2*PAGE, PAGE, 0).hex()))
+    check_metadata_inventory(multiple, sequence)
+    swapped = deepcopy(sequence)
+    swapped[6]["hex"] = struct.pack("<2Q", va+12*PAGE, va+11*PAGE).hex()
+    rejected(multiple, swapped, "metadata map pointer array mismatch")
+    print(f"Metadata inventory controls: 4 positive, {7+len(controls)+3} rejected")
+
 
 
 def check_launch(z, label, symbols):
