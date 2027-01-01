@@ -415,8 +415,17 @@ def check_acquisition(timeline, report, regs, rawserial, tables, metadata):
            "QMP UUID")
     demand(report["serial_sequence"] == ring_end+3 and
            report["snapshot_sequence"] == len(timeline), "QMP envelope sequence")
-    demand(b"".join(base64.b64decode(x["result"], validate=True) for x in timeline
-                    if x["execute"] == "ringbuf-read") == rawserial
+    # This exact collector reads its one bootserial device in base64 with
+    # the fixed 1 MiB request limit, before AND after stop. A matching serial
+    # digest alone does not justify a contradictory command description.
+    # Do not infer continuous channel history or absence of data loss.
+    chunks = [x for x in timeline if x["execute"] == "ringbuf-read"]
+    for row in chunks:
+        args = row.get("arguments")
+        demand(isinstance(args, dict) and type(args.get("size")) is int and
+               args == dict(device="bootserial", size=1 << 20, format="base64"),
+               "QMP ringbuf arguments")
+    demand(b"".join(base64.b64decode(x["result"], validate=True) for x in chunks) == rawserial
            and sha(rawserial) == report["serial_sha256"], "serial mismatch")
     demand(type(report["tables"]) is int and report["tables"] == len(tables),
            "saved table count mismatch")
@@ -428,12 +437,13 @@ def acquisition_self_test():
 
     launch = "b22b3117-04cd-41cf-bf05-a5d325488e0f"
     regs, serial = "fixture registers", b"fixture serial"
+    ring_args = dict(device="bootserial", size=1048576, format="base64")
     records = [
         ("query-uuid", None, {"UUID": launch}),
-        ("ringbuf-read", {}, base64.b64encode(serial).decode()),
+        ("ringbuf-read", ring_args, base64.b64encode(serial).decode()),
         ("stop", None, {}),
         ("query-status", None, {"running": False, "status": "paused"}),
-        ("ringbuf-read", {}, ""),
+        ("ringbuf-read", ring_args, ""),
         ("query-uuid", None, {"UUID": launch}),
         ("human-monitor-command", {"command-line": "info registers"}, regs),
         ("pmemsave", {"val": PAGE, "size": PAGE, "filename": "read.bin"}, {}),
@@ -456,7 +466,7 @@ def acquisition_self_test():
 
     tables = {PAGE: bytes(PAGE)}
     check_acquisition(timeline(records), report(records), regs, serial, tables, [])
-    extra = records[:2] + [("ringbuf-read", {}, "")] + records[2:]
+    extra = records[:2] + [("ringbuf-read", ring_args, "")] + records[2:]
     check_acquisition(timeline(extra), report(extra), regs, serial, tables, [])
     controls = [
         (records[:i] + records[i+1:], "QMP acquisition order/presence")
@@ -505,7 +515,24 @@ def acquisition_self_test():
     missing_result = timeline(records)
     del missing_result[3]["result"]
     reject(missing_result, report(records), "QMP acquisition response unsuccessful")
-    print(f"QMP acquisition controls: 2 positive, {len(controls)+11} rejected")
+    # Keep the returned bytes, their digest and the command sequence intact.
+    # The device, encoding and exact collector request size are independent
+    # invariants of both the draining phase and the post-stop read.
+    wrong_args = (
+        dict(ring_args, device="other-device"),
+        dict(ring_args, format="utf8"),
+        dict(ring_args, size=1048575),
+        dict(ring_args, size=1048576.0),
+        dict(ring_args, extra=True),
+        {k: v for k, v in ring_args.items() if k != "format"},
+        None,
+    )
+    for i in (1, 4):
+        for args in wrong_args:
+            rows = timeline(records)
+            rows[i]["arguments"] = args
+            reject(rows, report(records), "QMP ringbuf arguments")
+    print(f"QMP acquisition controls: 2 positive, {len(controls)+11+2*len(wrong_args)} rejected")
     physical_read_self_test()
 
 
