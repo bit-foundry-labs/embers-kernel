@@ -53,6 +53,10 @@ jobs:
         run: python3 research/darh/m06_inventory_reference.py
       - name: Check static RSP CFG walker self-tests
         run: python3 research/darh/m06_rsp_cfg.py --self-test
+      - name: Check exact stack reference and synthetic exception controls
+        run: |
+          python3 -B -S -E research/darh/m06_exact_stack.py --self-test
+          python3 -B -S -E -O research/darh/m06_exact_stack.py --self-test
       - name: Check retained capture acquisition order and presence
         run: python3 research/darh/m06_retained_bounds.py --self-test
       - name: Rehearse single-launch QMP event continuity (mock transport)

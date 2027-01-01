@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent, SHA-pinned RSP/control-flow audit of run 52214414727 ELFs.
+"""Independent, SHA-pinned RSP/control-flow audit of archived ELFs.
 
 Not a general x86 decoder or memory-safety proof. Uses GNU objdump and nm;
 manual target resolutions are valid only for the pinned bytes. No guest.
@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 HASHES = {
+    "post-155-default": "726cda50805e42a77f7676df02f52091be8f4041f58fdcf1ff0434e411c6bd69",
     "default": "80a96547350725d215f3e8fa28cbb8048012d5d38006496779980005771b86c3",
     "descriptor-evidence": "3ddef9f253ecaa0955525f9fbcd622cdfcc73baadb43c3d7ace7d52e0cc9e804",
     "fault-df": "33de4a065c1c70f77a0563ee9f714b967d8d4ea73b86f43f7d32f17fbed39a73",
@@ -131,7 +132,7 @@ class Image:
         return out
 
 
-def walk(image, start, initial):
+def walk(image, start, initial, observe=None):
     queue = [(start, initial, ())]
     seen = set()
     reachable = set()
@@ -150,6 +151,8 @@ def walk(image, start, initial):
         op, operands = image.ins[pc]
         args = operands.split("#", 1)[0].strip()
         nxt = image.next.get(pc)
+        if observe is not None:
+            observe(pc, depth, op, args)
 
         def edge(t, d=depth, s=stack):
             require(t in image.ins, f"unknown edge {pc:x} -> {t}")
