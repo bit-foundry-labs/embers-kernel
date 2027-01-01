@@ -56,6 +56,16 @@ make rust-active-pte-test
 
 Look for `PASS` and `no live QEMU`. In [`self_test`](scripts/check_active_pte_qmp.py), find the `huge` fixture. Why does the inherited stack check accept a 2 MiB page while the ELF check rejects the same mapping? Compare the calls to `walk_4k_only` and look for `allow_stack_2m`.
 
+## Effective and efficient testing
+
+Embers values evidence, not test volume. Every test should answer a specific engineering question, protect an invariant, or reproduce a known regression. Conserve contributor time, compute resources and CI capacity without compromising correctness.
+
+- **Choose the smallest useful check.** Start with the relevant host fixture or unit test. Use QEMU when the change affects boot, hardware-facing behavior, permissions, isolation or other emulator-observable invariants. Follow the [test selection guide](CONTRIBUTING.md#run-the-right-checks-before-opening-a-pr).
+- **Reuse verified evidence.** Check existing results for the exact revision, configuration and inputs before repeating a test. Rerun when those inputs change, a result is suspect, or an independent reproduction adds evidence. Retry failed jobs rather than successful jobs when appropriate.
+- **Avoid duplicate work.** Review open PRs and existing coverage before adding tests or commits. Prefer a focused negative control for a demonstrated gap over another broad test suite. Group related changes into one reviewable increment rather than repeatedly triggering CI.
+- **Preserve required verification.** All checks required by [branch protection](docs/BRANCH_PROTECTION.md) must still run and pass. Security-sensitive changes and milestone integration require comprehensive applicable regression evidence; do not skip, weaken or disguise a required test to save time or Actions usage.
+- **Prioritize review and integration.** When tests already answer the question, move to the next outstanding review, integration decision or engineering dependency. Report the revision, relevant outcomes and limitations instead of treating green CI or a high test count as a security guarantee.
+
 ## Research challenges
 
 Pick one question and share a result someone else can reproduce. The time estimates cover a first pass.
